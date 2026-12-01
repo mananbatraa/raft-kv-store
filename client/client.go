@@ -1,0 +1,275 @@
+// Package client is a Go client for the raft-kv-store HTTP API. It finds the
+// leader, follows leader hints, retries across nodes, and makes writes
+// idempotent with a client ID and per-request sequence numbers, so a write
+// retried after a timeout or failover is applied at most once.
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mananbatraa/raft-kv-store/server"
+)
+
+// Consistency selects the read path for Get.
+type Consistency string
+
+// Read consistency levels.
+const (
+	Linearizable Consistency = "index" // ReadIndex on the leader (default)
+	LogRead      Consistency = "log"   // read through the Raft log
+	Stale        Consistency = "stale" // any node's local state
+)
+
+// Client talks to a cluster. Writes from one Client are serialised (duplicate
+// detection keeps one outstanding request per client ID); use several
+// Clients for concurrent writers. Reads run concurrently.
+type Client struct {
+	endpoints []string
+	http      *http.Client
+	clientID  string
+	backoff   time.Duration
+
+	writeMu sync.Mutex
+	seq     uint64
+
+	mu     sync.Mutex
+	leader string
+}
+
+// Option customises a Client.
+type Option func(*Client)
+
+// WithHTTPClient sets the HTTP client.
+func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.http = h } }
+
+// WithClientID sets the idempotency identity (random by default).
+func WithClientID(id string) Option { return func(c *Client) { c.clientID = id } }
+
+// WithBackoff sets the pause between retries (default 20ms, doubling to 500ms).
+func WithBackoff(d time.Duration) Option { return func(c *Client) { c.backoff = d } }
+
+// New returns a client for the given node base URLs.
+func New(endpoints []string, opts ...Option) (*Client, error) {
+	if len(endpoints) == 0 {
+		return nil, errors.New("client: no endpoints")
+	}
+	c := &Client{
+		http:    &http.Client{Timeout: 10 * time.Second},
+		backoff: 20 * time.Millisecond,
+	}
+	for _, e := range endpoints {
+		c.endpoints = append(c.endpoints, strings.TrimRight(e, "/"))
+	}
+	for _, o := range opts {
+		o(c)
+	}
+	if c.clientID == "" {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, fmt.Errorf("client: generate id: %w", err)
+		}
+		c.clientID = hex.EncodeToString(b[:])
+	}
+	return c, nil
+}
+
+// Get reads key. found is false if the key does not exist.
+func (c *Client) Get(ctx context.Context, key string, consistency Consistency) (value string, found bool, err error) {
+	path := "/v1/kv/" + url.PathEscape(key)
+	if consistency != "" {
+		path += "?consistency=" + string(consistency)
+	}
+	resp, err := c.do(ctx, http.MethodGet, path, nil, nil, consistency == Stale)
+	if err != nil {
+		return "", false, err
+	}
+	return resp.Value, resp.Found, nil
+}
+
+// Put sets key to value.
+func (c *Client) Put(ctx context.Context, key, value string) error {
+	_, err := c.write(ctx, http.MethodPut, key, []byte(value))
+	return err
+}
+
+// Append appends value to key and returns the new value.
+func (c *Client) Append(ctx context.Context, key, value string) (string, error) {
+	body, _ := json.Marshal(server.PostRequest{Op: "append", Value: value})
+	resp, err := c.write(ctx, http.MethodPost, key, body)
+	if err != nil {
+		return "", err
+	}
+	return resp.Value, nil
+}
+
+// Delete removes key and reports whether it existed.
+func (c *Client) Delete(ctx context.Context, key string) (bool, error) {
+	resp, err := c.write(ctx, http.MethodDelete, key, nil)
+	if err != nil {
+		return false, err
+	}
+	return resp.Found, nil
+}
+
+// CAS sets key to value if its current value is expected (or, when expected
+// is nil, if the key does not exist). It returns whether the swap happened
+// and the value after the operation.
+func (c *Client) CAS(ctx context.Context, key string, expected *string, value string) (bool, string, error) {
+	req := server.PostRequest{Op: "cas", Value: value}
+	if expected == nil {
+		req.ExpectAbsent = true
+	} else {
+		req.Expected = *expected
+	}
+	body, _ := json.Marshal(req)
+	resp, err := c.write(ctx, http.MethodPost, key, body)
+	if err != nil {
+		return false, "", err
+	}
+	return resp.Swapped != nil && *resp.Swapped, resp.Value, nil
+}
+
+// Status fetches /v1/status from one endpoint as raw JSON.
+func (c *Client) Status(ctx context.Context, endpoint string) (json.RawMessage, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(endpoint, "/")+"/v1/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("client: status %s: %s", resp.Status, bytes.TrimSpace(b))
+	}
+	return b, nil
+}
+
+func (c *Client) write(ctx context.Context, method, key string, body []byte) (*server.KVResponse, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.seq++
+	headers := map[string]string{
+		server.HeaderClientID: c.clientID,
+		server.HeaderSeq:      strconv.FormatUint(c.seq, 10),
+	}
+	return c.do(ctx, method, "/v1/kv/"+url.PathEscape(key), body, headers, false)
+}
+
+// APIError is a non-retryable error returned by the server.
+type APIError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string { return fmt.Sprintf("kv: %d: %s", e.Status, e.Message) }
+
+// do sends a request, retrying on other nodes until ctx expires. With
+// anyNode the first reachable node answers (stale reads).
+func (c *Client) do(ctx context.Context, method, path string, body []byte, headers map[string]string, anyNode bool) (*server.KVResponse, error) {
+	backoff := c.backoff
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		endpoint := c.pick(attempt)
+		resp, retry, err := c.once(ctx, endpoint, method, path, body, headers, anyNode)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if !retry {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("client: %w (last error: %w)", ctx.Err(), lastErr)
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 500*time.Millisecond)
+	}
+}
+
+func (c *Client) pick(attempt int) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.leader != "" {
+		return c.leader
+	}
+	return c.endpoints[attempt%len(c.endpoints)]
+}
+
+func (c *Client) setLeader(addr string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.leader = addr
+}
+
+func (c *Client) once(ctx context.Context, endpoint, method, path string, body []byte,
+	headers map[string]string, anyNode bool) (*server.KVResponse, bool, error) {
+	var rd io.Reader
+	if body != nil {
+		rd = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint+path, rd)
+	if err != nil {
+		return nil, false, err
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		c.setLeader("")
+		return nil, true, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, true, err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusNotFound:
+		var kr server.KVResponse
+		if err := json.Unmarshal(raw, &kr); err != nil {
+			return nil, false, fmt.Errorf("client: decode response: %w", err)
+		}
+		if !anyNode {
+			c.setLeader(endpoint)
+		}
+		return &kr, false, nil
+	case http.StatusMisdirectedRequest:
+		var er server.ErrorResponse
+		_ = json.Unmarshal(raw, &er)
+		c.setLeader(er.LeaderAddr)
+		return nil, true, errors.New("not leader")
+	case http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusBadGateway:
+		c.setLeader("")
+		return nil, true, fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(raw))
+	default:
+		var er server.ErrorResponse
+		if json.Unmarshal(raw, &er) != nil || er.Error == "" {
+			er.Error = string(bytes.TrimSpace(raw))
+		}
+		return nil, false, &APIError{Status: resp.StatusCode, Message: er.Error}
+	}
+}
