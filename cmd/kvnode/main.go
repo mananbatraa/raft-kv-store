@@ -58,6 +58,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	defer storage.Close() // runs after srv.Stop below
 	srv, err := kv.NewServer(kv.Config{
 		Raft: raft.Config{
 			ID:                cfg.ID,

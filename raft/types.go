@@ -94,6 +94,7 @@ type Status struct {
 	CommitIndex   uint64   `json:"commit_index"`
 	LastApplied   uint64   `json:"last_applied"`
 	LastLogIndex  uint64   `json:"last_log_index"`
+	StableIndex   uint64   `json:"stable_index"`
 	SnapshotIndex uint64   `json:"snapshot_index"`
 	LogEntries    int      `json:"log_entries"`
 	Peers         []string `json:"peers"`

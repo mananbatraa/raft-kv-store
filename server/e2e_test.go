@@ -49,12 +49,13 @@ type httpCluster struct {
 	swaps   map[string]*swapHandler
 	mu      sync.Mutex
 	servers map[string]*kv.Server
+	stores  map[string]*raft.FileStorage
 }
 
 func newHTTPCluster(t *testing.T, n int) *httpCluster {
 	t.Helper()
 	c := &httpCluster{t: t, urls: map[string]string{}, dirs: map[string]string{},
-		swaps: map[string]*swapHandler{}, servers: map[string]*kv.Server{}}
+		swaps: map[string]*swapHandler{}, servers: map[string]*kv.Server{}, stores: map[string]*raft.FileStorage{}}
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("n%d", i+1)
 		c.ids = append(c.ids, id)
@@ -92,6 +93,7 @@ func (c *httpCluster) start(id string) {
 	}
 	c.mu.Lock()
 	c.servers[id] = srv
+	c.stores[id] = storage
 	c.mu.Unlock()
 	c.swaps[id].set(server.New(srv, srv.Node(), server.Options{Peers: c.urls}))
 }
@@ -99,11 +101,15 @@ func (c *httpCluster) start(id string) {
 func (c *httpCluster) stop(id string) {
 	c.swaps[id].set(nil)
 	c.mu.Lock()
-	srv := c.servers[id]
+	srv, store := c.servers[id], c.stores[id]
 	delete(c.servers, id)
+	delete(c.stores, id)
 	c.mu.Unlock()
 	if srv != nil {
 		srv.Stop()
+	}
+	if store != nil {
+		_ = store.Close()
 	}
 }
 

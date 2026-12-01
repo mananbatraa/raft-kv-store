@@ -36,7 +36,7 @@ func (n *Node) campaign() {
 	n.role = Candidate
 	n.votedFor = n.id
 	n.leaderID = ""
-	n.persist()
+	n.persistHardState()
 	n.resetElectionTimer()
 	n.log.Debug("starting election", "term", n.currentTerm)
 	if len(n.peers) == 0 {
@@ -133,7 +133,7 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	if (n.votedFor == "" || n.votedFor == args.CandidateID) &&
 		n.isUpToDate(args.LastLogIndex, args.LastLogTerm) {
 		n.votedFor = args.CandidateID
-		n.persist()
+		n.persistHardState()
 		n.resetElectionTimer()
 		reply.VoteGranted = true
 	}

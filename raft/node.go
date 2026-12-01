@@ -112,6 +112,18 @@ type Node struct {
 	entries     []Entry // entries[0] is a sentinel holding the snapshot index/term
 	snapshot    []byte
 
+	// Durability. Entries up to stableIndex are known to be in Storage.
+	// A leader appends proposals to memory only and the persister goroutine
+	// writes whatever accumulated in one Append (group commit); logGen
+	// changes whenever entries are removed, so a flush of a stale batch is
+	// not counted. persistMu orders Storage writes: it is acquired while
+	// holding mu (never the other way round), so writes reach storage in the
+	// order the in-memory changes were made.
+	stableIndex uint64
+	logGen      uint64
+	persistMu   sync.Mutex
+	persistCh   chan struct{}
+
 	// Volatile state.
 	role              Role
 	leaderID          string
@@ -143,15 +155,16 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:      cfg,
-		id:       cfg.ID,
-		log:      cfg.Logger.With("node", cfg.ID),
-		rng:      rand.New(rand.NewSource(cfg.Seed)), //nolint:gosec // timing jitter, not security
-		applyCh:  cfg.ApplyCh,
-		ctx:      ctx,
-		cancel:   cancel,
-		entries:  []Entry{{}},
-		triggers: make(map[string]chan struct{}),
+		cfg:       cfg,
+		id:        cfg.ID,
+		log:       cfg.Logger.With("node", cfg.ID),
+		rng:       rand.New(rand.NewSource(cfg.Seed)), //nolint:gosec // timing jitter, not security
+		applyCh:   cfg.ApplyCh,
+		ctx:       ctx,
+		cancel:    cancel,
+		entries:   []Entry{{}},
+		triggers:  make(map[string]chan struct{}),
+		persistCh: make(chan struct{}, 1),
 	}
 	for _, p := range cfg.Peers {
 		if p != cfg.ID {
@@ -166,9 +179,10 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	n.resetElectionTimer()
 
-	n.wg.Add(2 + len(n.peers))
+	n.wg.Add(3 + len(n.peers))
 	go n.ticker()
 	go n.applier()
+	go n.persister()
 	for _, p := range n.peers {
 		go n.replicator(p)
 	}
@@ -220,6 +234,7 @@ func (n *Node) Status() Status {
 		CommitIndex:   n.commitIndex,
 		LastApplied:   n.lastApplied,
 		LastLogIndex:  n.lastIndex(),
+		StableIndex:   n.stableIndex,
 		SnapshotIndex: n.firstIndex(),
 		LogEntries:    len(n.entries) - 1,
 		Peers:         append([]string(nil), n.cfg.Peers...),
@@ -262,7 +277,7 @@ func (n *Node) Snapshot(index uint64, data []byte) error {
 	}
 	n.compact(index, n.termAt(index))
 	n.snapshot = data
-	n.persistWithSnapshot()
+	n.persistSnapshot()
 	n.log.Debug("snapshot taken", "index", index, "log_entries", len(n.entries)-1)
 	return nil
 }
@@ -287,14 +302,25 @@ func (n *Node) compact(index, term uint64) {
 	newEntries = append(newEntries, Entry{Index: index, Term: term})
 	newEntries = append(newEntries, suffix...)
 	n.entries = newEntries
+	n.logGen++
+}
+
+// truncateFrom drops the entries from index on (a conflicting suffix).
+func (n *Node) truncateFrom(index uint64) {
+	n.entries = n.entries[:index-n.firstIndex()]
+	n.stableIndex = min(n.stableIndex, index-1)
+	n.logGen++
 }
 
 func (n *Node) appendLocal(t EntryType, data []byte) Entry {
 	e := Entry{Index: n.lastIndex() + 1, Term: n.currentTerm, Type: t, Data: data}
 	n.entries = append(n.entries, e)
-	n.persist()
-	if len(n.peers) == 0 {
-		n.advanceCommit()
+	// Not durable yet: the persister batches it with concurrent proposals.
+	// Followers may store it before we do (thesis §10.2.1); advanceCommit
+	// only counts this node once the entry is stable.
+	select {
+	case n.persistCh <- struct{}{}:
+	default:
 	}
 	n.triggerAll()
 	return e
@@ -309,74 +335,121 @@ func (n *Node) resetElectionTimer() {
 
 // --- persistence (caller holds mu) ---
 
-type persistentState struct {
-	Term     uint64
-	VotedFor string
-	Entries  []Entry
-}
-
 type snapshotFileFormat struct {
 	Index uint64
 	Term  uint64
 	Data  []byte
 }
 
-func (n *Node) encodeState() []byte {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(persistentState{n.currentTerm, n.votedFor, n.entries}); err != nil {
-		panic(fmt.Sprintf("raft: encode state: %v", err))
-	}
-	return buf.Bytes()
-}
+func (n *Node) hardState() HardState { return HardState{Term: n.currentTerm, VotedFor: n.votedFor} }
 
-// persist writes term, vote and log. A node that cannot persist cannot
-// safely continue (it could vote twice or lose acknowledged entries), so a
-// storage failure is fatal, as in etcd and other production Raft systems.
-func (n *Node) persist() {
-	if err := n.cfg.Storage.SaveState(n.encodeState()); err != nil {
-		panic(fmt.Sprintf("raft: persist state: %v", err))
+// A node that cannot persist cannot safely continue (it could vote twice or
+// lose acknowledged entries), so storage failures are fatal, as in etcd and
+// other production Raft systems.
+func mustPersist(what string, err error) {
+	if err != nil {
+		panic(fmt.Sprintf("raft: persist %s: %v", what, err))
 	}
 }
 
-func (n *Node) persistWithSnapshot() {
+// persistHardState durably records term and vote.
+func (n *Node) persistHardState() {
+	n.persistMu.Lock()
+	defer n.persistMu.Unlock()
+	mustPersist("hard state", n.cfg.Storage.SetHardState(n.hardState()))
+}
+
+// flushLog synchronously makes every entry in the log durable. Followers
+// call it before acknowledging entries.
+func (n *Node) flushLog() {
+	if n.stableIndex >= n.lastIndex() {
+		return
+	}
+	from := max(n.stableIndex, n.firstIndex()) + 1
+	batch := n.entries[from-n.firstIndex():]
+	n.persistMu.Lock()
+	defer n.persistMu.Unlock()
+	mustPersist("log", n.cfg.Storage.Append(batch))
+	n.stableIndex = n.lastIndex()
+}
+
+// persistSnapshot durably stores the snapshot together with the compacted
+// log, which makes every entry durable.
+func (n *Node) persistSnapshot() {
 	var buf bytes.Buffer
 	snap := snapshotFileFormat{Index: n.firstIndex(), Term: n.entries[0].Term, Data: n.snapshot}
 	if err := gob.NewEncoder(&buf).Encode(snap); err != nil {
 		panic(fmt.Sprintf("raft: encode snapshot: %v", err))
 	}
-	if err := n.cfg.Storage.SaveStateAndSnapshot(n.encodeState(), buf.Bytes()); err != nil {
-		panic(fmt.Sprintf("raft: persist snapshot: %v", err))
+	n.persistMu.Lock()
+	defer n.persistMu.Unlock()
+	mustPersist("snapshot", n.cfg.Storage.SaveSnapshot(buf.Bytes(), n.hardState(), n.entries))
+	n.stableIndex = n.lastIndex()
+}
+
+// persister writes the leader's newly proposed entries in batches: every
+// proposal that arrives while one fsync is in progress goes out in the next
+// one (group commit). The write happens outside mu so proposals, RPCs and
+// replication carry on meanwhile.
+func (n *Node) persister() {
+	defer n.wg.Done()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-n.persistCh:
+		}
+		n.mu.Lock()
+		if n.stopped {
+			n.mu.Unlock()
+			return
+		}
+		if n.stableIndex >= n.lastIndex() {
+			n.mu.Unlock()
+			continue
+		}
+		from := max(n.stableIndex, n.firstIndex()) + 1
+		batch := cloneEntries(n.entries[from-n.firstIndex():])
+		last, gen := n.lastIndex(), n.logGen
+		n.persistMu.Lock()
+		n.mu.Unlock()
+		err := n.cfg.Storage.Append(batch)
+		n.persistMu.Unlock()
+		mustPersist("log", err)
+
+		n.mu.Lock()
+		if gen == n.logGen && last > n.stableIndex {
+			n.stableIndex = last
+			if n.role == Leader {
+				n.advanceCommit()
+			}
+		}
+		n.mu.Unlock()
 	}
 }
 
 func (n *Node) restore() error {
-	stateBytes, err := n.cfg.Storage.ReadState()
+	hs, entries, snapBytes, err := n.cfg.Storage.Load()
 	if err != nil {
-		return fmt.Errorf("raft: read state: %w", err)
+		return fmt.Errorf("raft: load: %w", err)
 	}
-	if len(stateBytes) > 0 {
-		var ps persistentState
-		if err := gob.NewDecoder(bytes.NewReader(stateBytes)).Decode(&ps); err != nil {
-			return fmt.Errorf("raft: decode state: %w", err)
-		}
-		if len(ps.Entries) == 0 {
-			return errors.New("raft: decode state: empty log")
-		}
-		n.currentTerm, n.votedFor, n.entries = ps.Term, ps.VotedFor, ps.Entries
+	n.currentTerm, n.votedFor = hs.Term, hs.VotedFor
+	if len(entries) > 0 {
+		n.entries = entries
 	}
-	snapBytes, err := n.cfg.Storage.ReadSnapshot()
-	if err != nil {
-		return fmt.Errorf("raft: read snapshot: %w", err)
-	}
+	n.stableIndex = n.lastIndex()
 	if len(snapBytes) > 0 {
 		var sf snapshotFileFormat
 		if err := gob.NewDecoder(bytes.NewReader(snapBytes)).Decode(&sf); err != nil {
-			return fmt.Errorf("raft: decode snapshot: %w", err)
+			return fmt.Errorf("%w: decode snapshot: %v", ErrCorrupt, err)
 		}
-		// The snapshot is written before the state, so after a crash it may
-		// be newer than the log's sentinel: drop the entries it covers.
+		// The snapshot is written before the log is rewritten, so after a
+		// crash it may be newer than the log's sentinel: drop the entries it
+		// covers and rewrite the log so storage agrees with memory.
 		if sf.Index > n.firstIndex() {
 			n.compact(sf.Index, sf.Term)
+			n.snapshot = sf.Data
+			n.persistSnapshot()
 		}
 		n.snapshot = sf.Data
 		n.commitIndex = n.firstIndex()
@@ -396,7 +469,7 @@ func (n *Node) becomeFollower(term uint64) {
 		n.currentTerm = term
 		n.votedFor = ""
 		n.leaderID = ""
-		n.persist()
+		n.persistHardState()
 	}
 	if n.role == Leader {
 		n.log.Debug("stepping down", "term", n.currentTerm)
@@ -430,7 +503,7 @@ func (n *Node) becomeLeader() {
 // on a quorum, provided that entry is from the current term (§5.4.2).
 func (n *Node) advanceCommit() {
 	matches := make([]uint64, 0, len(n.peers)+1)
-	matches = append(matches, n.lastIndex())
+	matches = append(matches, n.stableIndex) // only durable entries count
 	for _, p := range n.peers {
 		matches = append(matches, n.matchIndex[p])
 	}

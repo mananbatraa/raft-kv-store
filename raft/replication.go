@@ -203,21 +203,21 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 		return reply
 	}
 
-	changed := false
 	for i, e := range entries {
 		if e.Index <= n.lastIndex() {
 			if n.termAt(e.Index) == e.Term {
 				continue
 			}
 			// Conflicting suffix: truncate it (never committed, §5.3).
-			n.entries = n.entries[:e.Index-n.firstIndex()]
+			n.truncateFrom(e.Index)
 		}
 		n.entries = append(n.entries, entries[i:]...)
-		changed = true
 		break
 	}
-	if changed {
-		n.persist()
+	// Everything we acknowledge must be durable, including matching entries
+	// we appended as leader but had not flushed before stepping down.
+	if n.stableIndex < prevIndex+uint64(len(entries)) {
+		n.flushLog()
 	}
 
 	if args.LeaderCommit > n.commitIndex {
@@ -249,7 +249,7 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 	n.compact(args.LastIncludedIndex, args.LastIncludedTerm)
 	n.snapshot = args.Data
 	n.commitIndex = args.LastIncludedIndex
-	n.persistWithSnapshot()
+	n.persistSnapshot()
 	if n.lastApplied < args.LastIncludedIndex {
 		n.pendingSnapshot = &ApplyMsg{
 			IsSnapshot: true, Snapshot: args.Data,
