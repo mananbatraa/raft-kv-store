@@ -1,0 +1,23 @@
+# Five-node cluster: docker compose -f docker-compose.yml -f docker-compose.5node.yml up -d
+x-peers: &peers n1=http://n1:8080,n2=http://n2:8080,n3=http://n3:8080,n4=http://n4:8080,n5=http://n5:8080
+services:
+  n1: { environment: { KV_PEERS: *peers } }
+  n2: { environment: { KV_PEERS: *peers } }
+  n3: { environment: { KV_PEERS: *peers } }
+  n4:
+    image: raft-kv-store:local
+    restart: unless-stopped
+    hostname: n4
+    environment: { KV_ID: n4, KV_PEERS: *peers, KV_MAX_RAFT_STATE: "1048576" }
+    ports: ["8084:8080"]
+    volumes: ["n4-data:/data"]
+  n5:
+    image: raft-kv-store:local
+    restart: unless-stopped
+    hostname: n5
+    environment: { KV_ID: n5, KV_PEERS: *peers, KV_MAX_RAFT_STATE: "1048576" }
+    ports: ["8085:8080"]
+    volumes: ["n5-data:/data"]
+volumes:
+  n4-data:
+  n5-data:

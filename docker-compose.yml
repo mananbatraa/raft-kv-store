@@ -1,0 +1,38 @@
+# Three-node cluster. Client API on localhost:8081-8083.
+#   docker compose up -d --build
+#   go run ./cmd/kvctl put hello world
+x-node: &node
+  build: .
+  image: raft-kv-store:local
+  restart: unless-stopped
+  environment: &env
+    KV_PEERS: n1=http://n1:8080,n2=http://n2:8080,n3=http://n3:8080
+    KV_ELECTION_TIMEOUT: 300ms
+    KV_HEARTBEAT_INTERVAL: 50ms
+    KV_MAX_RAFT_STATE: "1048576"
+    KV_LOG_LEVEL: info
+
+services:
+  n1:
+    <<: *node
+    hostname: n1
+    environment: { <<: *env, KV_ID: n1 }
+    ports: ["8081:8080"]
+    volumes: ["n1-data:/data"]
+  n2:
+    <<: *node
+    hostname: n2
+    environment: { <<: *env, KV_ID: n2 }
+    ports: ["8082:8080"]
+    volumes: ["n2-data:/data"]
+  n3:
+    <<: *node
+    hostname: n3
+    environment: { <<: *env, KV_ID: n3 }
+    ports: ["8083:8080"]
+    volumes: ["n3-data:/data"]
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:
