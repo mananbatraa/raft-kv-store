@@ -1,0 +1,193 @@
+// Package raft implements the Raft consensus algorithm (Ongaro & Ousterhout,
+// 2014) from scratch: leader election with pre-vote and check-quorum, log
+// replication with fast conflict backtracking, durable state, snapshots with
+// log compaction, and ReadIndex linearizable reads.
+//
+// The package is transport- and storage-agnostic: a Node talks to its peers
+// through a Transport and persists through a Storage. The repository ships an
+// HTTP transport for real clusters and a fault-injecting simulated network
+// for tests.
+package raft
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// Role is the role a node currently plays in the cluster.
+type Role int
+
+const (
+	// Follower is the passive role: it answers RPCs from leaders and candidates.
+	Follower Role = iota
+	// PreCandidate is probing whether an election could succeed (pre-vote)
+	// without disturbing the cluster's term.
+	PreCandidate
+	// Candidate is campaigning for leadership in a new term.
+	Candidate
+	// Leader accepts proposals and replicates the log.
+	Leader
+)
+
+func (r Role) String() string {
+	switch r {
+	case Follower:
+		return "follower"
+	case PreCandidate:
+		return "pre-candidate"
+	case Candidate:
+		return "candidate"
+	case Leader:
+		return "leader"
+	default:
+		return fmt.Sprintf("role(%d)", int(r))
+	}
+}
+
+// EntryType distinguishes application commands from internal entries.
+type EntryType uint8
+
+const (
+	// EntryCommand carries an opaque application command.
+	EntryCommand EntryType = iota
+	// EntryNoop is appended by every new leader so that it can commit entries
+	// from earlier terms and serve ReadIndex reads (Raft thesis §6.4).
+	EntryNoop
+)
+
+// Entry is a single log entry.
+type Entry struct {
+	Index uint64
+	Term  uint64
+	Type  EntryType
+	Data  []byte
+}
+
+// ApplyMsg is delivered, in log order, on the apply channel. Exactly one of
+// the entry fields or the snapshot fields is meaningful, selected by
+// IsSnapshot.
+type ApplyMsg struct {
+	IsSnapshot bool
+
+	// Committed log entry (IsSnapshot == false). Type is EntryNoop for
+	// leader no-ops; services should advance their applied index for them but
+	// otherwise ignore them.
+	Index uint64
+	Term  uint64
+	Type  EntryType
+	Data  []byte
+
+	// Snapshot to install (IsSnapshot == true). The service must replace its
+	// state with Snapshot, which reflects every entry up to SnapshotIndex.
+	Snapshot      []byte
+	SnapshotIndex uint64
+	SnapshotTerm  uint64
+}
+
+// Status is a point-in-time view of a node, for monitoring and tests.
+type Status struct {
+	ID            string   `json:"id"`
+	Role          string   `json:"role"`
+	Term          uint64   `json:"term"`
+	Leader        string   `json:"leader"`
+	CommitIndex   uint64   `json:"commit_index"`
+	LastApplied   uint64   `json:"last_applied"`
+	LastLogIndex  uint64   `json:"last_log_index"`
+	SnapshotIndex uint64   `json:"snapshot_index"`
+	LogEntries    int      `json:"log_entries"`
+	Peers         []string `json:"peers"`
+}
+
+// Errors returned by Node methods.
+var (
+	// ErrNotLeader means the node cannot serve the request because it is not
+	// the leader. Use the NotLeaderError for a hint about who is.
+	ErrNotLeader = errors.New("raft: not leader")
+	// ErrStopped means the node has been shut down.
+	ErrStopped = errors.New("raft: node stopped")
+	// ErrSnapshotOutOfRange means a service snapshot index is not usable.
+	ErrSnapshotOutOfRange = errors.New("raft: snapshot index out of range")
+)
+
+// NotLeaderError wraps ErrNotLeader with the ID of the node believed to be
+// leader, which may be empty when unknown.
+type NotLeaderError struct{ LeaderID string }
+
+func (e *NotLeaderError) Error() string {
+	if e.LeaderID == "" {
+		return "raft: not leader (leader unknown)"
+	}
+	return "raft: not leader (leader is " + e.LeaderID + ")"
+}
+
+// Unwrap lets errors.Is(err, ErrNotLeader) match.
+func (e *NotLeaderError) Unwrap() error { return ErrNotLeader }
+
+// RequestVoteArgs is the RequestVote RPC request. With PreVote set it is a
+// pre-vote probe: Term is the term the candidate would campaign in, and the
+// receiver changes no state.
+type RequestVoteArgs struct {
+	Term         uint64
+	CandidateID  string
+	LastLogIndex uint64
+	LastLogTerm  uint64
+	PreVote      bool
+}
+
+// RequestVoteReply is the RequestVote RPC response.
+type RequestVoteReply struct {
+	Term        uint64
+	VoteGranted bool
+}
+
+// AppendEntriesArgs is the AppendEntries RPC request (also the heartbeat).
+type AppendEntriesArgs struct {
+	Term         uint64
+	LeaderID     string
+	PrevLogIndex uint64
+	PrevLogTerm  uint64
+	Entries      []Entry
+	LeaderCommit uint64
+}
+
+// AppendEntriesReply is the AppendEntries RPC response. On a log mismatch the
+// follower fills ConflictTerm/ConflictIndex so the leader can skip a whole
+// term per round trip instead of one entry.
+type AppendEntriesReply struct {
+	Term          uint64
+	Success       bool
+	ConflictTerm  uint64
+	ConflictIndex uint64
+}
+
+// InstallSnapshotArgs is the InstallSnapshot RPC request. Snapshots are sent
+// in one piece; they hold the compacted KV state, which is small relative to
+// RPC limits for this project's workloads.
+type InstallSnapshotArgs struct {
+	Term              uint64
+	LeaderID          string
+	LastIncludedIndex uint64
+	LastIncludedTerm  uint64
+	Data              []byte
+}
+
+// InstallSnapshotReply is the InstallSnapshot RPC response.
+type InstallSnapshotReply struct {
+	Term uint64
+}
+
+// Transport sends RPCs to peers. Implementations must honour ctx for
+// cancellation and deadlines and must be safe for concurrent use.
+type Transport interface {
+	RequestVote(ctx context.Context, peer string, args *RequestVoteArgs) (*RequestVoteReply, error)
+	AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error)
+	InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
+}
+
+// Handler is the receiving side of the RPCs; *Node implements it.
+type Handler interface {
+	HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply
+	HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
+	HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply
+}
