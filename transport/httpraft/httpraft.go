@@ -21,6 +21,7 @@ const (
 	PathRequestVote     = "/raft/request-vote"
 	PathAppendEntries   = "/raft/append-entries"
 	PathInstallSnapshot = "/raft/install-snapshot"
+	PathTimeoutNow      = "/raft/timeout-now"
 	contentType         = "application/x-gob"
 	// MaxBodyBytes bounds an RPC body (snapshots are sent whole).
 	MaxBodyBytes = 256 << 20
@@ -77,6 +78,11 @@ func (t *Transport) InstallSnapshot(ctx context.Context, peer string, args *raft
 	return post[raft.InstallSnapshotReply](ctx, t, peer, PathInstallSnapshot, args)
 }
 
+// TimeoutNow implements raft.Transport.
+func (t *Transport) TimeoutNow(ctx context.Context, peer string, args *raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
+	return post[raft.TimeoutNowReply](ctx, t, peer, PathTimeoutNow, args)
+}
+
 func post[R any](ctx context.Context, t *Transport, peer, path string, args any) (*R, error) {
 	base, ok := t.PeerAddr(peer)
 	if !ok {
@@ -113,6 +119,7 @@ func Handler(h raft.Handler) http.Handler {
 	mux.Handle("POST "+PathRequestVote, serve(h.HandleRequestVote))
 	mux.Handle("POST "+PathAppendEntries, serve(h.HandleAppendEntries))
 	mux.Handle("POST "+PathInstallSnapshot, serve(h.HandleInstallSnapshot))
+	mux.Handle("POST "+PathTimeoutNow, serve(h.HandleTimeoutNow))
 	return mux
 }
 

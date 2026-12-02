@@ -23,6 +23,10 @@ func (h *countingHandler) HandleInstallSnapshot(a *raft.InstallSnapshotArgs) *ra
 	h.calls++
 	return &raft.InstallSnapshotReply{Term: a.Term}
 }
+func (h *countingHandler) HandleTimeoutNow(a *raft.TimeoutNowArgs) *raft.TimeoutNowReply {
+	h.calls++
+	return &raft.TimeoutNowReply{Term: a.Term}
+}
 
 func ping(n *Network, from, to string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)

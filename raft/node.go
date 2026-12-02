@@ -169,6 +169,12 @@ type Node struct {
 	nextHeartbeat time.Time
 	triggers      map[string]chan struct{}
 	reads         []*readRequest
+
+	// Leadership transfer in progress (see transfer.go): proposals are
+	// refused while transferTarget is set.
+	transferTarget   string
+	transferDeadline time.Time
+	transferSent     bool
 }
 
 // NewNode restores a node from cfg.Storage and starts its background
@@ -285,6 +291,9 @@ func (n *Node) Propose(data []byte) (index, term uint64, err error) {
 	}
 	if n.role != Leader {
 		return 0, 0, &NotLeaderError{LeaderID: n.leaderID}
+	}
+	if n.transferTarget != "" {
+		return 0, 0, ErrTransferInProgress
 	}
 	e := n.appendLocal(EntryCommand, data)
 	return e.Index, e.Term, nil
@@ -511,6 +520,7 @@ func (n *Node) becomeFollower(term uint64) {
 		n.persistHardState()
 	}
 	if n.role == Leader {
+		n.transferTarget, n.transferSent = "", false
 		n.log.Debug("stepping down", "term", n.currentTerm)
 		n.failReads(&NotLeaderError{})
 		n.notifyProgress()
@@ -571,6 +581,7 @@ func (n *Node) advanceCommit() {
 	}
 	if n.role == Leader && !n.isVoter(n.id) && n.commitIndex >= n.configIndex {
 		n.log.Info("removed from the configuration; stepping down", "term", n.currentTerm)
+		n.handOff()
 		n.becomeFollower(n.currentTerm)
 		n.leaderID = ""
 	}
@@ -612,6 +623,9 @@ func (n *Node) tick(now time.Time) {
 		if !now.Before(n.nextHeartbeat) {
 			n.nextHeartbeat = now.Add(n.cfg.HeartbeatInterval)
 			n.triggerAll()
+		}
+		if n.transferTarget != "" && now.After(n.transferDeadline) {
+			n.abortTransfer("timed out")
 		}
 		if !n.cfg.DisableCheckQuorum && now.Sub(n.leaderSince) > n.cfg.ElectionTimeout && !n.hasRecentQuorum(now) {
 			n.log.Debug("check-quorum failed, stepping down", "term", n.currentTerm)

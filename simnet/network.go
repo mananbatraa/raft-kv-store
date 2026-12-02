@@ -258,3 +258,7 @@ func (t *transport) AppendEntries(ctx context.Context, peer string, args *raft.A
 func (t *transport) InstallSnapshot(ctx context.Context, peer string, args *raft.InstallSnapshotArgs) (*raft.InstallSnapshotReply, error) {
 	return call(ctx, t.net, t.from, peer, args, raft.Handler.HandleInstallSnapshot)
 }
+
+func (t *transport) TimeoutNow(ctx context.Context, peer string, args *raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
+	return call(ctx, t.net, t.from, peer, args, raft.Handler.HandleTimeoutNow)
+}

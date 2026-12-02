@@ -113,6 +113,10 @@ func (n *Node) AddMember(ctx context.Context, m Member) error {
 		n.mu.Unlock()
 		return ErrConfigChangeInProgress
 	}
+	if n.transferTarget != "" {
+		n.mu.Unlock()
+		return ErrTransferInProgress
+	}
 	delete(n.learners, m.ID)
 	added = true
 	index, term := n.appendConfig(append(slices.Clone(n.members), m))
@@ -150,6 +154,9 @@ func (n *Node) canChangeConfig() error {
 	}
 	if n.role != Leader {
 		return &NotLeaderError{LeaderID: n.leaderID}
+	}
+	if n.transferTarget != "" {
+		return ErrTransferInProgress
 	}
 	if n.configIndex > n.commitIndex || len(n.learners) > 0 || n.termAt(n.commitIndex) != n.currentTerm {
 		return ErrConfigChangeInProgress

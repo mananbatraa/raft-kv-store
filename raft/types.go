@@ -113,6 +113,14 @@ var (
 	ErrStopped = errors.New("raft: node stopped")
 	// ErrSnapshotOutOfRange means a service snapshot index is not usable.
 	ErrSnapshotOutOfRange = errors.New("raft: snapshot index out of range")
+	// ErrTransferInProgress is returned by Propose and membership changes
+	// while the leader is handing leadership over. It wraps ErrNotLeader:
+	// the caller should retry, shortly, against whichever node leads next.
+	ErrTransferInProgress = fmt.Errorf("%w: leadership transfer in progress", ErrNotLeader)
+	// ErrTransferFailed means a leadership transfer did not complete within
+	// an election timeout (or another node won the election). The old
+	// leader, if still leading, accepts requests again.
+	ErrTransferFailed = errors.New("raft: leadership transfer failed")
 )
 
 // NotLeaderError wraps ErrNotLeader with the ID of the node believed to be
@@ -184,12 +192,26 @@ type InstallSnapshotReply struct {
 	Term uint64
 }
 
+// TimeoutNowArgs is the TimeoutNow RPC request (Raft thesis §3.10): the
+// leader tells a caught-up follower to start an election at once, skipping
+// pre-vote, so leadership moves without waiting for an election timeout.
+type TimeoutNowArgs struct {
+	Term     uint64
+	LeaderID string
+}
+
+// TimeoutNowReply is the TimeoutNow RPC response.
+type TimeoutNowReply struct {
+	Term uint64
+}
+
 // Transport sends RPCs to peers. Implementations must honour ctx for
 // cancellation and deadlines and must be safe for concurrent use.
 type Transport interface {
 	RequestVote(ctx context.Context, peer string, args *RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error)
 	InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
+	TimeoutNow(ctx context.Context, peer string, args *TimeoutNowArgs) (*TimeoutNowReply, error)
 }
 
 // Handler is the receiving side of the RPCs; *Node implements it.
@@ -197,4 +219,5 @@ type Handler interface {
 	HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply
 	HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 	HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply
+	HandleTimeoutNow(args *TimeoutNowArgs) *TimeoutNowReply
 }

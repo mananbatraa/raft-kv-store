@@ -86,6 +86,9 @@ func (n *Node) sendAppend(peer string, term, seq uint64) bool {
 			n.nextIndex[peer] = match + 1
 		}
 		n.advanceCommit()
+		if peer == n.transferTarget {
+			n.maybeSendTimeoutNow()
+		}
 		return n.nextIndex[peer] <= n.lastIndex()
 	}
 
@@ -144,6 +147,9 @@ func (n *Node) sendSnapshot(peer string, term, seq uint64) bool {
 		n.nextIndex[peer] = n.matchIndex[peer] + 1
 	}
 	n.advanceCommit()
+	if peer == n.transferTarget {
+		n.maybeSendTimeoutNow()
+	}
 	return n.nextIndex[peer] <= n.lastIndex()
 }
 
@@ -288,7 +294,10 @@ func (n *Node) acceptLeader(term uint64, leader string) {
 	if term > n.currentTerm || n.role != Follower {
 		n.becomeFollower(term)
 	}
-	n.leaderID = leader
+	if n.leaderID != leader {
+		n.leaderID = leader
+		n.notifyProgress()
+	}
 	n.lastLeaderContact = time.Now()
 	n.resetElectionTimer()
 }

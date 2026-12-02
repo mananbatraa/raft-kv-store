@@ -24,6 +24,10 @@ func (echoHandler) HandleInstallSnapshot(a *raft.InstallSnapshotArgs) *raft.Inst
 	return &raft.InstallSnapshotReply{Term: a.Term + uint64(len(a.Data))}
 }
 
+func (echoHandler) HandleTimeoutNow(a *raft.TimeoutNowArgs) *raft.TimeoutNowReply {
+	return &raft.TimeoutNowReply{Term: a.Term + uint64(len(a.LeaderID))}
+}
+
 func TestRoundTrip(t *testing.T) {
 	ts := httptest.NewServer(Handler(echoHandler{}))
 	defer ts.Close()
@@ -43,6 +47,10 @@ func TestRoundTrip(t *testing.T) {
 	is, err := tr.InstallSnapshot(ctx, "p", &raft.InstallSnapshotArgs{Term: 1, Data: []byte("abc")})
 	if err != nil || is.Term != 4 {
 		t.Fatalf("InstallSnapshot = %+v, %v", is, err)
+	}
+	tn, err := tr.TimeoutNow(ctx, "p", &raft.TimeoutNowArgs{Term: 7, LeaderID: "n1"})
+	if err != nil || tn.Term != 9 {
+		t.Fatalf("TimeoutNow = %+v, %v", tn, err)
 	}
 }
 
