@@ -38,7 +38,7 @@ jobs:
         run: ./scripts/smoke.sh
       - name: Logs on failure
         if: failure()
-        run: docker compose logs
+        run: docker compose --profile join logs
       - name: Tear down
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile join down -v

@@ -3,6 +3,7 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -50,12 +51,14 @@ type httpCluster struct {
 	mu      sync.Mutex
 	servers map[string]*kv.Server
 	stores  map[string]*raft.FileStorage
+	joiners map[string]bool
 }
 
 func newHTTPCluster(t *testing.T, n int) *httpCluster {
 	t.Helper()
 	c := &httpCluster{t: t, urls: map[string]string{}, dirs: map[string]string{},
-		swaps: map[string]*swapHandler{}, servers: map[string]*kv.Server{}, stores: map[string]*raft.FileStorage{}}
+		swaps: map[string]*swapHandler{}, servers: map[string]*kv.Server{}, stores: map[string]*raft.FileStorage{},
+		joiners: map[string]bool{}}
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("n%d", i+1)
 		c.ids = append(c.ids, id)
@@ -82,7 +85,7 @@ func (c *httpCluster) start(id string) {
 	}
 	srv, err := kv.NewServer(kv.Config{
 		Raft: raft.Config{
-			ID: id, Peers: c.ids, Transport: httpraft.NewTransport(c.urls), Storage: storage,
+			ID: id, Peers: c.ids, Join: c.joiners[id], Transport: httpraft.NewTransport(c.urls), Storage: storage,
 			ElectionTimeout: 150 * time.Millisecond, HeartbeatInterval: 30 * time.Millisecond,
 			RPCTimeout: 100 * time.Millisecond,
 		},
@@ -95,7 +98,20 @@ func (c *httpCluster) start(id string) {
 	c.servers[id] = srv
 	c.stores[id] = storage
 	c.mu.Unlock()
-	c.swaps[id].set(server.New(srv, srv.Node(), server.Options{Peers: c.urls}))
+	c.swaps[id].set(server.New(srv, srv.Node(), server.Options{Peers: c.urls, Membership: srv.Node()}))
+}
+
+// addJoiner starts a new server with no configuration, ready to be added.
+func (c *httpCluster) addJoiner(id string) string {
+	sw := &swapHandler{}
+	ts := httptest.NewServer(sw)
+	c.t.Cleanup(ts.Close)
+	c.swaps[id], c.urls[id], c.dirs[id] = sw, ts.URL, c.t.TempDir()
+	c.joiners[id] = true
+	c.ids = append(c.ids, id)
+	c.start(id)
+	c.t.Cleanup(func() { c.stop(id) })
+	return ts.URL
 }
 
 func (c *httpCluster) stop(id string) {
@@ -272,5 +288,86 @@ func TestClientErrors(t *testing.T) {
 	}
 	if _, err := cl.Status(ctx, "http://127.0.0.1:1"); err == nil {
 		t.Fatal("expected status error")
+	}
+}
+
+func TestHTTPMembershipChanges(t *testing.T) {
+	c := newHTTPCluster(t, 3)
+	cl, err := client.New(c.endpoints(), client.WithBackoff(10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := range 20 {
+		if err := cl.Put(ctx, fmt.Sprintf("k%d", i), "v"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Validation errors are not retried.
+	var apiErr *client.APIError
+	if _, err := cl.AddMember(ctx, "n9", "not a url"); !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+		t.Fatalf("bad addr: %v", err)
+	}
+
+	// Add a fourth server that was started with -join.
+	url4 := c.addJoiner("n4")
+	resp, err := cl.AddMember(ctx, "n4", url4)
+	if err != nil {
+		t.Fatalf("add member: %v", err)
+	}
+	if len(resp.Members) != 4 {
+		t.Fatalf("members after add: %+v", resp.Members)
+	}
+	for _, m := range resp.Members {
+		if m.Addr != c.urls[m.ID] {
+			t.Fatalf("member %s has addr %q, want %q", m.ID, m.Addr, c.urls[m.ID])
+		}
+	}
+	if err := cl.Put(ctx, "after-add", "yes"); err != nil {
+		t.Fatal(err)
+	}
+	// The new server has the whole history.
+	only4, _ := client.New([]string{url4})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		v, found, err := only4.Get(ctx, "after-add", client.Stale)
+		if err == nil && found && v == "yes" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("new member never caught up: %q %v %v", v, found, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if v, _, err := only4.Get(ctx, "k3", client.Stale); err != nil || v != "v" {
+		t.Fatalf("k3 on new member = %q %v", v, err)
+	}
+
+	// Remove the current leader; the others carry on.
+	leader := c.leader()
+	if resp, err = cl.RemoveMember(ctx, leader); err != nil {
+		t.Fatalf("remove leader: %v", err)
+	}
+	if len(resp.Members) != 3 {
+		t.Fatalf("members after remove: %+v", resp.Members)
+	}
+	rest := make([]string, 0, 3)
+	for _, id := range c.ids {
+		if id != leader {
+			rest = append(rest, c.urls[id])
+		}
+	}
+	cl2, _ := client.New(rest, client.WithBackoff(10*time.Millisecond))
+	if err := cl2.Put(ctx, "after-remove", "yes"); err != nil {
+		t.Fatalf("put after removing leader: %v", err)
+	}
+	mr, err := cl2.Members(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mr.LeaderID == leader || mr.LeaderID == "" {
+		t.Fatalf("leader after removal = %q", mr.LeaderID)
 	}
 }

@@ -19,7 +19,7 @@ up:
 	docker compose up -d --build
 
 down:
-	docker compose down -v
+	docker compose --profile join down -v
 
 smoke:
 	./scripts/smoke.sh

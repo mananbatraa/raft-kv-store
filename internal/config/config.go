@@ -17,6 +17,7 @@ import (
 type Node struct {
 	ID                string
 	Peers             map[string]string // ID -> base URL (includes self)
+	Join              bool              // start without a configuration and wait to be added
 	Listen            string
 	DataDir           string
 	ElectionTimeout   time.Duration
@@ -85,6 +86,11 @@ func FromEnv(getenv Getenv) (Node, error) {
 		LogLevel:          orDefault(getenv("KV_LOG_LEVEL"), "info"),
 	}
 	var err error
+	if v := getenv("KV_JOIN"); v != "" {
+		if n.Join, err = strconv.ParseBool(v); err != nil {
+			return n, fmt.Errorf("KV_JOIN: %w", err)
+		}
+	}
 	if v := getenv("KV_PEERS"); v != "" {
 		if n.Peers, err = ParsePeers(v); err != nil {
 			return n, fmt.Errorf("KV_PEERS: %w", err)

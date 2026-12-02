@@ -27,7 +27,7 @@ func TestFromEnvFull(t *testing.T) {
 	n, err := FromEnv(env(map[string]string{
 		"KV_ID": "n2", "KV_PEERS": "n1=h1:8080, n2=http://h2:8080/ ,n3=https://h3",
 		"KV_ELECTION_TIMEOUT": "1s", "KV_HEARTBEAT_INTERVAL": "100ms",
-		"KV_MAX_RAFT_STATE": "1024", "KV_READ_MODE": "log",
+		"KV_MAX_RAFT_STATE": "1024", "KV_READ_MODE": "log", "KV_JOIN": "true",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func TestFromEnvFull(t *testing.T) {
 	if got := strings.Join(n.PeerIDs(), ","); got != "n1,n2,n3" {
 		t.Fatalf("PeerIDs = %s", got)
 	}
-	if n.ElectionTimeout != time.Second || n.MaxRaftState != 1024 || n.ReadMode != kv.ReadLog {
+	if n.ElectionTimeout != time.Second || n.MaxRaftState != 1024 || n.ReadMode != kv.ReadLog || !n.Join {
 		t.Fatalf("parsed %+v", n)
 	}
 }
@@ -53,6 +53,7 @@ func TestFromEnvErrors(t *testing.T) {
 		"bad duration": {"KV_ELECTION_TIMEOUT": "soon"},
 		"bad int":      {"KV_MAX_RAFT_STATE": "big"},
 		"bad mode":     {"KV_READ_MODE": "maybe"},
+		"bad join":     {"KV_JOIN": "perhaps"},
 	} {
 		if _, err := FromEnv(env(m)); err == nil {
 			t.Errorf("%s: expected error", name)

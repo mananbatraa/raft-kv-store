@@ -142,6 +142,35 @@ func (c *Client) CAS(ctx context.Context, key string, expected *string, value st
 	return resp.Swapped != nil && *resp.Swapped, resp.Value, nil
 }
 
+// Members returns the cluster configuration as the leader sees it.
+func (c *Client) Members(ctx context.Context) (*server.MembersResponse, error) {
+	return c.members(ctx, http.MethodGet, "/v1/members", nil)
+}
+
+// AddMember adds a server, which must already be running with -join, at
+// base URL addr. It returns once the change has committed.
+func (c *Client) AddMember(ctx context.Context, id, addr string) (*server.MembersResponse, error) {
+	body, _ := json.Marshal(server.AddMemberRequest{ID: id, Addr: addr})
+	return c.members(ctx, http.MethodPost, "/v1/members", body)
+}
+
+// RemoveMember removes a server and returns once the change has committed.
+func (c *Client) RemoveMember(ctx context.Context, id string) (*server.MembersResponse, error) {
+	return c.members(ctx, http.MethodDelete, "/v1/members/"+url.PathEscape(id), nil)
+}
+
+func (c *Client) members(ctx context.Context, method, path string, body []byte) (*server.MembersResponse, error) {
+	raw, err := c.doRaw(ctx, method, path, body, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	var mr server.MembersResponse
+	if err := json.Unmarshal(raw, &mr); err != nil {
+		return nil, fmt.Errorf("client: decode response: %w", err)
+	}
+	return &mr, nil
+}
+
 // Status fetches /v1/status from one endpoint as raw JSON.
 func (c *Client) Status(ctx context.Context, endpoint string) (json.RawMessage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(endpoint, "/")+"/v1/status", nil)
@@ -182,9 +211,23 @@ type APIError struct {
 
 func (e *APIError) Error() string { return fmt.Sprintf("kv: %d: %s", e.Status, e.Message) }
 
-// do sends a request, retrying on other nodes until ctx expires. With
-// anyNode the first reachable node answers (stale reads).
+// do sends a KV request (see doRaw) and decodes the response.
 func (c *Client) do(ctx context.Context, method, path string, body []byte, headers map[string]string, anyNode bool) (*server.KVResponse, error) {
+	raw, err := c.doRaw(ctx, method, path, body, headers, anyNode)
+	if err != nil {
+		return nil, err
+	}
+	var kr server.KVResponse
+	if err := json.Unmarshal(raw, &kr); err != nil {
+		return nil, fmt.Errorf("client: decode response: %w", err)
+	}
+	return &kr, nil
+}
+
+// doRaw sends a request, retrying on other nodes until ctx expires, and
+// returns the body of a 200 or 404 response. With anyNode the first
+// reachable node answers (stale reads).
+func (c *Client) doRaw(ctx context.Context, method, path string, body []byte, headers map[string]string, anyNode bool) ([]byte, error) {
 	backoff := c.backoff
 	var lastErr error
 	for attempt := 0; ; attempt++ {
@@ -222,7 +265,7 @@ func (c *Client) setLeader(addr string) {
 }
 
 func (c *Client) once(ctx context.Context, endpoint, method, path string, body []byte,
-	headers map[string]string, anyNode bool) (*server.KVResponse, bool, error) {
+	headers map[string]string, anyNode bool) ([]byte, bool, error) {
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
@@ -249,19 +292,17 @@ func (c *Client) once(ctx context.Context, endpoint, method, path string, body [
 	}
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusNotFound:
-		var kr server.KVResponse
-		if err := json.Unmarshal(raw, &kr); err != nil {
-			return nil, false, fmt.Errorf("client: decode response: %w", err)
-		}
 		if !anyNode {
 			c.setLeader(endpoint)
 		}
-		return &kr, false, nil
+		return raw, false, nil
 	case http.StatusMisdirectedRequest:
 		var er server.ErrorResponse
 		_ = json.Unmarshal(raw, &er)
 		c.setLeader(er.LeaderAddr)
 		return nil, true, errors.New("not leader")
+	case http.StatusConflict: // membership change in progress
+		return nil, true, fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(raw))
 	case http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusBadGateway:
 		c.setLeader("")
 		return nil, true, fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(raw))

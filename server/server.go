@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -32,11 +33,24 @@ type Store interface {
 	Stats() kv.Stats
 }
 
+// Membership is the subset of raft.Node the admin endpoints need.
+type Membership interface {
+	Members() []raft.Member
+	AddMember(ctx context.Context, m raft.Member) error
+	RemoveMember(ctx context.Context, id string) error
+	LeaderID() string
+}
+
 // Options configures the API.
 type Options struct {
 	// Peers maps node IDs to their base URLs, used to point clients at the
-	// leader.
+	// leader. Members added at runtime are looked up in Membership.
 	Peers map[string]string
+	// Membership enables the /v1/members admin endpoints when set.
+	Membership Membership
+	// MembershipTimeout bounds a membership change, including the time a
+	// new server needs to catch up (default 30s).
+	MembershipTimeout time.Duration
 	// DefaultReadMode applies when a GET has no ?consistency= parameter.
 	DefaultReadMode kv.ReadMode
 	// RequestTimeout bounds each client request (default 3s).
@@ -58,6 +72,9 @@ func New(store Store, raftHandler raft.Handler, opts Options) *API {
 	if opts.RequestTimeout == 0 {
 		opts.RequestTimeout = 3 * time.Second
 	}
+	if opts.MembershipTimeout == 0 {
+		opts.MembershipTimeout = 30 * time.Second
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
@@ -67,6 +84,11 @@ func New(store Store, raftHandler raft.Handler, opts Options) *API {
 	a.mux.HandleFunc("DELETE /v1/kv/{key}", a.handleDelete)
 	a.mux.HandleFunc("POST /v1/kv/{key}", a.handlePost)
 	a.mux.HandleFunc("GET /v1/status", a.handleStatus)
+	if opts.Membership != nil {
+		a.mux.HandleFunc("GET /v1/members", a.handleMembers)
+		a.mux.HandleFunc("POST /v1/members", a.handleAddMember)
+		a.mux.HandleFunc("DELETE /v1/members/{id}", a.handleRemoveMember)
+	}
 	a.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -190,22 +212,113 @@ func (a *API) propose(w http.ResponseWriter, r *http.Request, cmd kv.Command) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// MembersResponse is the body of the /v1/members endpoints.
+type MembersResponse struct {
+	Members  []raft.Member `json:"members"`
+	LeaderID string        `json:"leader_id,omitempty"`
+}
+
+// AddMemberRequest is the body of POST /v1/members.
+type AddMemberRequest struct {
+	ID   string `json:"id"`
+	Addr string `json:"addr"`
+}
+
+func (a *API) membersResponse() MembersResponse {
+	m := a.opts.Membership
+	members := m.Members()
+	for i := range members {
+		if members[i].Addr == "" { // bootstrap members carry no address
+			members[i].Addr = a.opts.Peers[members[i].ID]
+		}
+	}
+	return MembersResponse{Members: members, LeaderID: m.LeaderID()}
+}
+
+func (a *API) handleMembers(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, a.membersResponse())
+}
+
+func (a *API) handleAddMember(w http.ResponseWriter, r *http.Request) {
+	var req AddMemberRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid JSON body: " + err.Error()})
+		return
+	}
+	if req.ID == "" || req.Addr == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "id and addr are required"})
+		return
+	}
+	if u, err := url.Parse(req.Addr); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "addr must be an http(s) base URL"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), a.opts.MembershipTimeout)
+	defer cancel()
+	if err := a.opts.Membership.AddMember(ctx, raft.Member{ID: req.ID, Addr: req.Addr}); err != nil {
+		a.writeError(w, err)
+		return
+	}
+	a.log.Info("member added", "id", req.ID, "addr", req.Addr)
+	writeJSON(w, http.StatusOK, a.membersResponse())
+}
+
+func (a *API) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), a.opts.MembershipTimeout)
+	defer cancel()
+	if err := a.opts.Membership.RemoveMember(ctx, id); err != nil {
+		a.writeError(w, err)
+		return
+	}
+	a.log.Info("member removed", "id", id)
+	writeJSON(w, http.StatusOK, a.membersResponse())
+}
+
+// addrOf returns the base URL of node id, from the static peer list or the
+// current configuration.
+func (a *API) addrOf(id string) string {
+	if addr, ok := a.opts.Peers[id]; ok || id == "" {
+		return addr
+	}
+	if a.opts.Membership != nil {
+		for _, m := range a.opts.Membership.Members() {
+			if m.ID == id {
+				return m.Addr
+			}
+		}
+	}
+	return ""
+}
+
 func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, a.store.Stats())
 }
 
 // writeError maps store errors to HTTP statuses:
 //
+//	400 Bad Request          invalid membership change
+//	409 Conflict             another membership change is in progress, or
+//	                         the change was lost to a leader change (retry)
 //	421 Misdirected Request  not the leader (body names the leader if known)
 //	503 Service Unavailable  leadership lost mid-request / shutting down
-//	504 Gateway Timeout      no answer within the request timeout
+//	504 Gateway Timeout      no answer within the request timeout, or a new
+//	                         member did not catch up
 func (a *API) writeError(w http.ResponseWriter, err error) {
 	var nle *raft.NotLeaderError
 	switch {
 	case errors.As(err, &nle):
 		writeJSON(w, http.StatusMisdirectedRequest, ErrorResponse{
-			Error: "not leader", LeaderID: nle.LeaderID, LeaderAddr: a.opts.Peers[nle.LeaderID],
+			Error: "not leader", LeaderID: nle.LeaderID, LeaderAddr: a.addrOf(nle.LeaderID),
 		})
+	case errors.Is(err, raft.ErrInvalidMember):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+	case errors.Is(err, raft.ErrConfigChangeInProgress), errors.Is(err, raft.ErrConfigChangeLost):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error()})
+	case errors.Is(err, raft.ErrCatchUpTimeout):
+		writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Error: err.Error()})
 	case errors.Is(err, raft.ErrNotLeader):
 		writeJSON(w, http.StatusMisdirectedRequest, ErrorResponse{Error: "not leader"})
 	case errors.Is(err, context.DeadlineExceeded):

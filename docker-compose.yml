@@ -1,6 +1,11 @@
 # Three-node cluster. Client API on localhost:8081-8083.
 #   docker compose up -d --build
 #   go run ./cmd/kvctl put hello world
+#
+# n4 is a spare server for membership changes. It starts with KV_JOIN and
+# waits to be added:
+#   docker compose --profile join up -d n4
+#   go run ./cmd/kvctl add-member n4 http://n4:8080
 x-node: &node
   build: .
   image: raft-kv-store:local
@@ -31,8 +36,20 @@ services:
     environment: { <<: *env, KV_ID: n3 }
     ports: ["8083:8080"]
     volumes: ["n3-data:/data"]
+  n4:
+    <<: *node
+    hostname: n4
+    profiles: [join]
+    environment:
+      <<: *env
+      KV_ID: n4
+      KV_JOIN: "true"
+      KV_PEERS: n1=http://n1:8080,n2=http://n2:8080,n3=http://n3:8080,n4=http://n4:8080
+    ports: ["8084:8080"]
+    volumes: ["n4-data:/data"]
 
 volumes:
   n1-data:
   n2-data:
   n3-data:
+  n4-data:

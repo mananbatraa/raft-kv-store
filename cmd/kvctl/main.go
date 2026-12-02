@@ -6,6 +6,9 @@
 //	kvctl delete <key>
 //	kvctl cas <key> <expected|-> <new>     ("-" means "key must not exist")
 //	kvctl status
+//	kvctl members
+//	kvctl add-member <id> <url>   (the server must be running with -join)
+//	kvctl remove-member <id>
 package main
 
 import (
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mananbatraa/raft-kv-store/client"
+	"github.com/mananbatraa/raft-kv-store/server"
 )
 
 func main() {
@@ -120,6 +124,35 @@ func run(args []string) error {
 				continue
 			}
 			fmt.Printf("%s: %s", ep, st)
+		}
+	case "members", "add-member", "remove-member":
+		var resp *server.MembersResponse
+		switch rest[0] {
+		case "members":
+			err = need(0)
+			if err == nil {
+				resp, err = c.Members(ctx)
+			}
+		case "add-member":
+			err = need(2)
+			if err == nil {
+				resp, err = c.AddMember(ctx, rest[1], rest[2])
+			}
+		default:
+			err = need(1)
+			if err == nil {
+				resp, err = c.RemoveMember(ctx, rest[1])
+			}
+		}
+		if err != nil {
+			return err
+		}
+		for _, m := range resp.Members {
+			role := "follower"
+			if m.ID == resp.LeaderID {
+				role = "leader"
+			}
+			fmt.Printf("%s\t%s\t%s\n", m.ID, role, m.Addr)
 		}
 	default:
 		return fmt.Errorf("unknown command %q", rest[0])

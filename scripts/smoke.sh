@@ -58,10 +58,41 @@ put "${PORTS[$NL]}" after-failover ok
 echo "restarting ${NODES[$L]}"
 $COMPOSE start "${NODES[$L]}"
 wait_for "localhost:${PORTS[$L]}/healthz"
-for _ in $(seq 1 30); do
-  v=$(curl -fsS "localhost:${PORTS[$L]}/v1/kv/after-failover?consistency=stale" 2>/dev/null | sed -E 's/.*"value":"([^"]*)".*/\1/' || true)
-  [ "$v" = "ok" ] && { echo "smoke test passed"; exit 0; }
-  sleep 1
-done
-echo "restarted node did not catch up" >&2
-exit 1
+stale_get() { # port key
+  curl -fsS "localhost:$1/v1/kv/$2?consistency=stale" 2>/dev/null | sed -E 's/.*"value":"([^"]*)".*/\1/' || true
+}
+
+wait_value() { # port key value
+  for _ in $(seq 1 30); do
+    [ "$(stale_get "$1" "$2")" = "$3" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+wait_value "${PORTS[$L]}" after-failover ok || { echo "restarted node did not catch up" >&2; exit 1; }
+
+# Membership: start n4 with KV_JOIN, add it, check it has the data, remove it.
+member_change() { # method path [body]
+  for _ in $(seq 1 20); do
+    LP=${PORTS[$(wait_leader)]}
+    if curl -fsS -X "$1" -H 'Content-Type: application/json' ${3:+--data "$3"} "localhost:$LP$2" >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "membership change $1 $2 failed" >&2; return 1
+}
+
+echo "adding n4"
+$COMPOSE --profile join up -d n4
+wait_for "localhost:8084/healthz"
+member_change POST /v1/members '{"id":"n4","addr":"http://n4:8080"}'
+curl -fsS "localhost:${PORTS[$(wait_leader)]}/v1/members"; echo
+wait_value 8084 key20 value20 || { echo "n4 did not catch up" >&2; exit 1; }
+
+echo "removing n4"
+member_change DELETE /v1/members/n4
+put "${PORTS[$(wait_leader)]}" after-remove ok
+[ "$(get "${PORTS[$(wait_leader)]}" after-remove)" = "ok" ] || { echo "write after removal failed" >&2; exit 1; }
+echo "smoke test passed"

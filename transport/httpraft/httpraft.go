@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mananbatraa/raft-kv-store/raft"
@@ -25,10 +26,27 @@ const (
 	MaxBodyBytes = 256 << 20
 )
 
-// Transport implements raft.Transport over HTTP.
+// Transport implements raft.Transport over HTTP. It also implements
+// raft.PeerAddressSetter, so servers added at runtime become reachable.
 type Transport struct {
+	mu     sync.RWMutex
 	peers  map[string]string // node ID -> base URL, e.g. http://n1:8080
 	client *http.Client
+}
+
+// SetPeerAddr implements raft.PeerAddressSetter.
+func (t *Transport) SetPeerAddr(id, addr string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.peers[id] = strings.TrimRight(addr, "/")
+}
+
+// PeerAddr returns the base URL of a peer, if known.
+func (t *Transport) PeerAddr(id string) (string, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	u, ok := t.peers[id]
+	return u, ok
 }
 
 // NewTransport returns a transport that reaches peers at the given base URLs.
@@ -60,7 +78,7 @@ func (t *Transport) InstallSnapshot(ctx context.Context, peer string, args *raft
 }
 
 func post[R any](ctx context.Context, t *Transport, peer, path string, args any) (*R, error) {
-	base, ok := t.peers[peer]
+	base, ok := t.PeerAddr(peer)
 	if !ok {
 		return nil, fmt.Errorf("httpraft: unknown peer %q", peer)
 	}

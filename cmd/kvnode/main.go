@@ -42,6 +42,7 @@ func run() error {
 	flag.StringVar(&peers, "peers", "", "cluster members as id=url,... (KV_PEERS)")
 	flag.StringVar(&cfg.Listen, "listen", cfg.Listen, "HTTP listen address (KV_LISTEN)")
 	flag.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "directory for Raft state and snapshots (KV_DATA_DIR)")
+	flag.BoolVar(&cfg.Join, "join", cfg.Join, "start with no configuration and wait to be added via POST /v1/members (KV_JOIN)")
 	flag.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "debug, info, warn or error (KV_LOG_LEVEL)")
 	flag.Parse()
 	if peers != "" {
@@ -63,6 +64,7 @@ func run() error {
 		Raft: raft.Config{
 			ID:                cfg.ID,
 			Peers:             cfg.PeerIDs(),
+			Join:              cfg.Join,
 			Transport:         httpraft.NewTransport(cfg.Peers),
 			Storage:           storage,
 			ElectionTimeout:   cfg.ElectionTimeout,
@@ -79,7 +81,7 @@ func run() error {
 	defer srv.Stop()
 
 	api := server.New(srv, srv.Node(), server.Options{
-		Peers: cfg.Peers, DefaultReadMode: cfg.ReadMode,
+		Peers: cfg.Peers, Membership: srv.Node(), DefaultReadMode: cfg.ReadMode,
 		RequestTimeout: cfg.RequestTimeout, Logger: logger,
 	})
 	httpSrv := &http.Server{
