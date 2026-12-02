@@ -3,8 +3,10 @@
 A distributed, strongly consistent key-value store in Go, built on an
 implementation of the **Raft consensus algorithm written from scratch** (no
 etcd/raft or hashicorp/raft). It includes leader election with pre-vote and
-check-quorum, log replication with fast conflict backtracking, durable
-state, snapshots with log compaction, and **linearizable reads via ReadIndex**.
+check-quorum, log replication with fast conflict backtracking, a
+**write-ahead log with group commit**, snapshots with log compaction,
+**single-server membership changes** with learner catch-up, and
+**linearizable reads via ReadIndex**.
 It is tested against a fault-injecting simulated network, and every
 concurrent history is checked for **linearizability with
 [porcupine](https://github.com/anishathalye/porcupine)**, Jepsen-style.
@@ -18,6 +20,9 @@ hello
 $ docker compose stop n2            # kill the leader; a new one takes over
 $ go run ./cmd/kvctl append greeting ", world"
 hello, world
+$ docker compose --profile join up -d n4                # a spare server
+$ go run ./cmd/kvctl add-member n4 http://n4:8080       # grow to 4 voters
+$ go run ./cmd/kvctl remove-member n1                   # shrink again
 ```
 
 ## Features
@@ -26,13 +31,14 @@ hello, world
 |------|--------------------|
 | Leader election | Randomised timeouts, **pre-vote** (a rejoining partitioned node can't depose a healthy leader), **check-quorum** (a leader that loses its majority steps down) |
 | Replication | Per-peer replicator goroutines with batching (up to 512 entries/RPC), **fast backtracking** by conflicting term, commit only of current-term entries (§5.4.2), leader no-op on election |
-| Persistence | Term, vote and log are made durable before replying; atomic write-temp + fsync + rename + dir fsync; crash between snapshot and state writes is reconciled on restart |
-| Snapshots | Service-driven snapshots when Raft state exceeds a threshold, log compaction, `InstallSnapshot` for lagging followers, restore on restart |
+| Persistence | Append-only **write-ahead log** (CRC-framed records, torn-tail recovery, corruption detection); **group commit**: concurrent proposals share one fsync, and the leader replicates before its own fsync finishes (thesis §10.2.1); followers fsync before acknowledging |
+| Snapshots | Service-driven snapshots when the WAL exceeds a threshold, log compaction (WAL rewrite), `InstallSnapshot` for lagging followers, crash between snapshot and WAL rewrite reconciled on restart |
+| Membership | **Single-server add/remove** (thesis §4.1) through the log; new servers catch up as **non-voting learners** first; a leader can remove itself; uncommitted changes revert when overwritten; admin API + `kvctl add-member/remove-member` |
 | Reads | **ReadIndex** (linearizable, no log write), log reads (linearizable, slower), stale local reads (fast, any node) |
 | KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent) |
 | Exactly-once writes | Client ID + sequence number dedup table, replicated and included in snapshots, deterministic bounded eviction |
 | API | JSON over HTTP; followers answer `421` with the leader's address; Go client follows hints and retries safely |
-| Testing | Simulated network (partitions, drops, delays, reordering, black holes, crashes), seeded and replayable; porcupine linearizability checker; race detector in CI; docker-compose smoke test with leader failover |
+| Testing | Simulated network (partitions, drops, delays, reordering, black holes, crashes), seeded and replayable; porcupine linearizability checker, including under **membership churn**; WAL fuzz test; race detector in CI; docker-compose smoke test with leader failover and adding/removing a server |
 
 ## Architecture
 
@@ -42,26 +48,38 @@ flowchart LR
         C[Go client / kvctl / kvbench]
     end
     subgraph Node["kvnode (one per replica)"]
-        API[server: HTTP API<br/>/v1/kv/key, /v1/status]
+        API[server: HTTP API<br/>/v1/kv/key, /v1/members, /v1/status]
         KV[kv.Server<br/>state machine, dedup,<br/>waiters, snapshots]
-        R[raft.Node<br/>election, replication,<br/>ReadIndex]
-        S[(FileStorage<br/>raft-state + snapshot)]
+        R[raft.Node<br/>election, replication,<br/>membership, ReadIndex]
+        P[persister<br/>group commit]
+        S[(FileStorage<br/>wal + snapshot)]
         T[httpraft transport<br/>/raft/*]
     end
     C -- "PUT/GET/POST/DELETE" --> API
     API -- "Propose / Get" --> KV
     KV -- "Propose, ReadIndex, Snapshot" --> R
     R -- "ApplyMsg (committed entries, snapshots)" --> KV
-    R -- persist --> S
+    R -- "new entries" --> P
+    P -- "one fsync per batch" --> S
+    R -- "votes, follower appends, snapshots" --> S
     R <-- "RequestVote / AppendEntries / InstallSnapshot" --> T
     T <--> Peers[(other replicas)]
 ```
 
 A write goes: client → leader's API → `kv.Server.Propose` → `raft.Node.Propose`
-(append + persist) → replicators send `AppendEntries` → once a majority has
-persisted it, the leader advances its commit index → the applier delivers the
-entry on the apply channel → the state machine applies it (deduplicating by
-client ID/sequence) → the waiting request gets its result.
+(append to the in-memory log) → in parallel, the persister appends everything
+proposed since its last fsync to the WAL in one record and one fsync, and the
+replicators send `AppendEntries` (followers fsync before replying) → once a
+majority, counting the leader only for entries it has fsynced, has the entry,
+the leader advances its commit index → the applier delivers the entry on the
+apply channel → the state machine applies it (deduplicating by client
+ID/sequence) → the waiting request gets its result.
+
+A membership change goes: `POST /v1/members` on the leader → the leader
+replicates to the new server as a learner (not counted in any quorum) in
+rounds until a round completes within an election timeout → it appends a
+configuration entry, which every node uses as soon as it is in its log → the
+change commits under the new configuration.
 
 A linearizable read goes: leader records its commit index → confirms it is
 still leader with one heartbeat round acknowledged by a majority → waits until
@@ -72,7 +90,7 @@ no disk write.
 
 | Path | Responsibility |
 |------|----------------|
-| `raft/` | Consensus: `node.go` (state, persistence, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries, InstallSnapshot), `readindex.go`, `storage.go` (memory + file storage) |
+| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries, InstallSnapshot), `membership.go` (configuration changes, learners), `readindex.go`, `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
 | `kv/` | Replicated state machine (`statemachine.go`) and the server that drives it through Raft (`server.go`) |
 | `simnet/` | In-process fault-injecting network used by the tests |
 | `internal/lincheck/` | Porcupine model and history recorder |
@@ -87,7 +105,7 @@ no disk write.
 
 ```sh
 docker compose up -d --build            # nodes on localhost:8081-8083
-./scripts/smoke.sh                       # write, failover, restart, verify
+./scripts/smoke.sh                       # write, failover, restart, add/remove n4
 docker compose -f docker-compose.yml -f docker-compose.5node.yml up -d   # 5 nodes
 ```
 
@@ -100,7 +118,17 @@ for i in 1 2 3; do
   KV_LISTEN=:808$i KV_DATA_DIR=./data/n$i ./bin/kvnode &
 done
 ./bin/kvctl put k v && ./bin/kvctl get k && ./bin/kvctl status
+
+# Add a fourth server: start it with -join, then add it through the leader.
+./bin/kvnode -id n4 -join -listen :8084 -data-dir ./data/n4 \
+  -peers n1=http://localhost:8081,n2=http://localhost:8082,n3=http://localhost:8083,n4=http://localhost:8084 &
+./bin/kvctl add-member n4 http://localhost:8084
+./bin/kvctl members
 ```
+
+A server started with `-join` never campaigns and waits to be added; once a
+configuration exists in its data directory, the flag and `-peers` member list
+are ignored on restart (addresses in `-peers` are still used to reach peers).
 
 ### HTTP API
 
@@ -111,13 +139,18 @@ done
 | `POST /v1/kv/{key}` | `{"op":"append","value":"..."}` | `200` with the new value |
 | `POST /v1/kv/{key}` | `{"op":"cas","expected":"old","value":"new"}` or `{"op":"cas","expect_absent":true,"value":"new"}` | `200 {"swapped":true\|false, "value": current}` |
 | `DELETE /v1/kv/{key}` | | `200 {"found": existed}` |
-| `GET /v1/status` | | node role, term, leader, commit/applied index, snapshot index, log size |
+| `GET /v1/members` | | `{"members":[{"id","addr"}],"leader_id"}` |
+| `POST /v1/members` | `{"id":"n4","addr":"http://n4:8080"}` | `200` once the server has caught up and the change has committed |
+| `DELETE /v1/members/{id}` | | `200` once committed (removing the leader makes it step down) |
+| `GET /v1/status` | | node role, term, leader, commit/applied/stable index, snapshot index, WAL size, members |
 | `GET /healthz` | | `200` |
 
 Writes accept `X-Client-ID` and `X-Request-Seq` headers; a retried request
 with the same pair is applied at most once and returns the original result.
 Errors: `421` not leader (body has `leader_id` and `leader_addr`), `503`
-leadership lost mid-request (safe to retry), `504` no quorum in time.
+leadership lost mid-request (safe to retry), `504` no quorum in time,
+`409` another membership change is in progress (retry), `400` invalid
+membership change.
 
 ### Configuration (environment, flags override)
 
@@ -125,13 +158,14 @@ leadership lost mid-request (safe to retry), `504` no quorum in time.
 |---|---|---|
 | `KV_ID` | | this node's ID (must be in `KV_PEERS`) |
 | `KV_PEERS` | | `id=url,...` for every member |
+| `KV_JOIN` | `false` | start with no configuration and wait to be added (`POST /v1/members`) |
 | `KV_LISTEN` | `:8080` | API + Raft listener |
-| `KV_DATA_DIR` | `./data` | Raft state and snapshot directory |
+| `KV_DATA_DIR` | `./data` | write-ahead log and snapshot directory |
 | `KV_ELECTION_TIMEOUT` | `300ms` | minimum election timeout (actual: random in [T, 2T)) |
 | `KV_HEARTBEAT_INTERVAL` | `50ms` | leader heartbeat period |
 | `KV_RPC_TIMEOUT` | `200ms` | per-RPC timeout |
 | `KV_REQUEST_TIMEOUT` | `3s` | per-client-request timeout |
-| `KV_MAX_RAFT_STATE` | `8388608` | snapshot when persisted Raft state exceeds this many bytes (0 = never) |
+| `KV_MAX_RAFT_STATE` | `8388608` | snapshot when the write-ahead log exceeds this many bytes (0 = never) |
 | `KV_READ_MODE` | `index` | default read consistency: `index`, `log` or `stale` |
 | `KV_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
@@ -155,6 +189,20 @@ control test showing disruption without it), check-quorum step-down,
 ReadIndex (including an isolated leader that must *not* serve a read), and
 snapshot install under disconnects, crashes and an unreliable network.
 
+**Membership tests** (`raft/membership_test.go`) add a server (and check the
+quorum grows: 3 of 4 commit, 2 of 4 do not), add one that must be brought up
+to date with a snapshot and keep the configuration across a full restart
+after it was compacted, remove a follower that keeps running (pre-vote stops
+it disrupting the term), remove the leader, revert an uncommitted change made
+by an isolated leader (`ErrConfigChangeLost`), refuse concurrent changes, and
+give up cleanly on an unreachable new server.
+
+**Storage tests** (`raft/storage_test.go`) run one contract against the
+memory and WAL storage, cut the last WAL record in half (torn write), flip a
+byte mid-file (must be reported, not silently truncated), fuzz the WAL
+decoder (`FuzzReplayWAL`), reconcile a snapshot newer than the log, and
+check group commit (1,280 concurrent proposals took 2 fsyncs in one run).
+
 The test harness checks, on every applied entry, that no two nodes ever apply
 different commands at the same index and that each node applies in order.
 
@@ -165,12 +213,14 @@ time, and check the history with porcupine:
 
 | Test | Faults | Typical ops checked |
 |---|---|---|
-| `TestLinearizableReliable` | none | ~5,000 |
+| `TestLinearizableReliable` | none | ~88,000 |
 | `TestLinearizableUnreliable` | 10% request + 10% reply drops, random delay | ~800 |
-| `TestLinearizablePartitions` | random majority/minority splits every 0.3–1s | ~6,000 |
-| `TestLinearizableCrashRestart` | crash a minority, restart from persisted state | ~6,000 |
-| `TestLinearizableSnapshots` | crashes + 4 KB snapshot threshold | many |
-| `TestLinearizableEverything` | all of the above at once, 5 nodes, 7 clients | ~500 |
+| `TestLinearizablePartitions` | random majority/minority splits every 0.3–1s | ~97,000 |
+| `TestLinearizableCrashRestart` | crash a minority, restart from persisted state | ~91,000 |
+| `TestLinearizableSnapshots` | crashes + 4 KB snapshot threshold | ~108,000 |
+| `TestLinearizableMembershipChanges` | remove a random member (sometimes the leader) and add it back, ~15 changes in 5 s | ~95,000 |
+| `TestLinearizableMembershipAndPartitions` | membership churn + partitions + unreliable network + snapshots | ~900 |
+| `TestLinearizableEverything` | drops, partitions, crashes and snapshots at once, 5 nodes, 7 clients | ~1,000 |
 
 Writes whose outcome a client never learns are recorded as "may have taken
 effect at any later time"; a non-linearizable history fails the test and
@@ -178,32 +228,37 @@ writes porcupine's HTML visualisation.
 
 ## Benchmarks
 
-In-process 3-node cluster over `simnet` with no network delay (measures
-consensus + state-machine overhead; `make bench`, 8 parallel clients,
-Intel Xeon 2.1 GHz, 4 vCPU):
+Real 3-node cluster over HTTP on one machine (4 vCPU Xeon 2.3 GHz cloud VM),
+fsync'd WAL, `kvbench` with 16 clients and 100-byte values, 8 s per
+run. "Before" is the previous storage, which rewrote and fsynced the whole
+Raft state on every append; both were measured back to back on the same
+machine.
+
+| Workload | Before | With WAL + group commit | Read p50 / p99 | Write p50 / p99 |
+|---|---|---|---|---|
+| 100% writes | 161 ops/s | **8,440 ops/s** (52×) | | 1.7 ms / 4.6 ms |
+| 50% reads, ReadIndex | 822 ops/s | **10,450 ops/s** | 1.3 ms / 3.5 ms | 1.5 ms / 4.0 ms |
+| 95% reads, ReadIndex | 2,090 ops/s | **15,860 ops/s** | 0.9 ms / 3.0 ms | 1.2 ms / 3.6 ms |
+| 95% reads, log reads | 188 ops/s | **9,660 ops/s** | 1.5 ms / 4.1 ms | 1.5 ms / 4.1 ms |
+
+Two things changed. Each append now writes only the new entries instead of
+the whole log, and fsyncs are shared: while one fsync is in flight, every
+proposal that arrives joins the next batch, and replication to followers
+proceeds in parallel with the leader's own fsync. (In `TestGroupCommit`,
+1,280 proposals from 32 goroutines needed 2 fsyncs.)
+
+In-process 3-node cluster over `simnet` with no network delay (consensus +
+state-machine overhead; `make bench`, parallel clients):
 
 | Operation | Latency/op (parallel) | Throughput |
 |---|---|---|
-| `put` (through the log) | 300 µs | ~3,300 ops/s |
-| `get`, ReadIndex | 21 µs | ~48,000 ops/s |
-| `get`, through the log | 338 µs | ~3,000 ops/s |
-| `get`, stale local | 0.09 µs | ~11M ops/s |
+| `put` (through the log) | 49 µs | ~20,000 ops/s |
+| `get`, ReadIndex | 27 µs | ~37,000 ops/s |
+| `get`, through the log | 45 µs | ~22,000 ops/s |
+| `get`, stale local | 0.11 µs | ~9M ops/s |
 
-Real 3-node cluster over HTTP on one machine with fsync'd file storage
-(`kvbench`, 16 clients, 100-byte values):
-
-| Workload | Throughput | Read p50 / p99 | Write p50 / p99 |
-|---|---|---|---|
-| 50% reads, ReadIndex | 790 ops/s | 16 ms / 42 ms | 21 ms / 65 ms |
-| 95% reads, ReadIndex | 2,150 ops/s | 6 ms / 22 ms | 13 ms / 25 ms |
-| 95% reads, log reads | 200 ops/s | 69 ms / 155 ms | 69 ms / 155 ms |
-
-**ReadIndex is ~10× faster than reading through the log**, because a read
-costs one heartbeat round instead of a log append, an fsync on a majority and
-an apply. Write throughput is currently bounded by persistence: every append
-rewrites and fsyncs the whole Raft state file. Replacing it with an
-append-only write-ahead log with group commit is the next planned change
-(see `PROGRESS.md`).
+**ReadIndex is still the cheapest linearizable read**: it costs one
+heartbeat round instead of a log append, an fsync on a majority and an apply.
 
 ## Design decisions
 
@@ -228,6 +283,25 @@ append-only write-ahead log with group commit is the next planned change
 - **Snapshots are taken by the service, installed by Raft.** Raft hands the
   snapshot to the service on the same ordered apply channel as entries, so the
   service never sees a snapshot and entries out of order.
+- **Group commit without a separate log thread per request.** Proposals only
+  append to memory; one persister goroutine flushes everything new in a
+  single WAL record. The leader counts itself towards a quorum only for
+  entries it has fsynced, so an entry can commit on followers' disks while
+  the leader's fsync is still running, and a leader crash before its fsync
+  loses nothing that was acknowledged. Storage writes are serialised by a
+  second mutex taken while holding the node mutex, so they reach disk in the
+  order the log changed, without holding the node mutex during fsync.
+- **One WAL file, rewritten on snapshot.** Segmenting would avoid rewriting
+  the retained suffix, but snapshots already bound the log, and a single
+  file keeps recovery simple: replay records, truncate a torn tail, refuse a
+  bad checksum anywhere else.
+- **Single-server membership changes, not joint consensus.** Adding or
+  removing one server at a time keeps every old and new majority
+  overlapping, so the configuration can switch as soon as the entry is
+  appended. A leader only changes membership after committing an entry in
+  its own term (the fix for the bug Ongaro reported in 2015), and new
+  servers catch up as learners first so adding an empty server never stalls
+  commits.
 - **Storage failure is fatal.** A node that cannot persist cannot safely vote
   or acknowledge entries, so it panics (as etcd does) rather than continuing.
 - **HTTP + gob for peer RPCs.** No code generation, binary-safe, and one
@@ -238,10 +312,10 @@ append-only write-ahead log with group commit is the next planned change
 
 ## Limitations and roadmap
 
-- Membership changes (single-server add/remove) are not implemented yet; the
-  peer set is fixed at startup.
-- Persistence rewrites the whole state file per append (see Benchmarks); a
-  segmented WAL with group commit is next.
+- No leadership transfer yet: removing or stopping the leader costs one
+  election timeout of unavailability.
 - Snapshots are sent in one RPC (fine for this store's data sizes; chunking
   would be needed for very large state).
+- The WAL is one file rewritten at each snapshot rather than segments.
+- No Prometheus metrics endpoint yet (`/v1/status` has the raw numbers).
 - Keys may not contain `/` in the HTTP API.
