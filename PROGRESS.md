@@ -65,15 +65,56 @@ torn tail, corruption, fuzz, group commit, restore reconciliation,
 8 membership tests, HTTP membership e2e, 2 linearizability tests under
 membership churn (~15 changes per run, one with partitions + drops).
 
+## Status after run 3 (Dec 1, 10:40 PM MST)
+
+Done:
+- **Leadership transfer** (`raft/transfer.go`, thesis §3.10):
+  `Node.TransferLeadership(ctx, target)` (empty target = voter with the
+  highest matchIndex). The leader sets `transferTarget`, refuses proposals
+  and config changes with `ErrTransferInProgress` (wraps `ErrNotLeader`,
+  HTTP 503), sends `TimeoutNow` once `matchIndex[target] == lastIndex`
+  (checked after every successful append/snapshot to the target), and
+  abandons the transfer in `tick` after one election timeout
+  (`ErrTransferFailed`, HTTP 409). `HandleTimeoutNow` makes a voter
+  campaign immediately (no pre-vote). `becomeFollower` clears the transfer;
+  `acceptLeader` now calls `notifyProgress` when the leader changes so
+  waiters notice. A leader that commits its own removal calls `handOff()`
+  (TimeoutNow to the best caught-up voter) before stepping down.
+  `Transport`/`Handler` gained `TimeoutNow` (simnet + httpraft
+  `/raft/timeout-now`).
+- `POST /v1/leader/transfer`, `client.TransferLeadership`,
+  `kvctl transfer-leader [id]`; `kvnode` transfers leadership on SIGTERM
+  before shutting the listener down (measured: ~5 ms hand-off; failover
+  with `docker compose stop` 119-130 ms vs `kill` 400-506 ms).
+- **Prometheus metrics** (`internal/metrics`, client_golang v1.22.0):
+  scrape-time collector over `kv.Stats()` (term, commit/applied/stable/
+  snapshot index, apply lag, role, members, learners, campaigns, elections
+  won, keys, WAL bytes, snapshots); `Storage` decorator (WAL append latency,
+  group-commit batch size, snapshot + hard-state latency); `Transport`
+  decorator (per-RPC latency by type/outcome, keeps `PeerAddressSetter`);
+  HTTP middleware via `server.Options.Observer` labelled by route pattern.
+  `raft.Status` gained `Campaigns` and `ElectionsWon`.
+- `deploy/prometheus/` scrape config + alert rules + `promtool` rule tests;
+  compose `monitoring` profile; CI validates config and runs the rule tests
+  with the `prom/prometheus` image (could not run promtool locally: Docker
+  Hub rate-limited the sandbox and binary downloads are not allowed).
+- Smoke test now also transfers leadership and checks `/metrics`; ran it
+  locally against real containers: passes.
+
+Tests: 103 tests + 1 fuzz target across 8 packages, all passing locally
+with `-race`; golangci-lint 0 issues. New: 6 transfer tests, 2
+linearizability tests with a transfer nemesis (~20 transfers per run),
+HTTP transfer e2e, 5 metrics tests, extra error-mapping cases.
+
 ## Next steps (priority order)
 
-1. Leadership transfer (TimeoutNow) for graceful shutdown and for removing
-   the leader without an election-timeout gap.
-2. Prometheus `/metrics` (term, commit index, apply lag, fsync batch size,
-   RPC latency).
-3. Chunked InstallSnapshot.
-4. Segmented WAL (avoid rewriting the retained suffix on snapshot).
-5. Final polish for the last run of the slot (Dec 2, 10:40 PM).
+1. Final polish for the last run of the slot (Dec 2, 10:40 PM): re-run
+   benchmarks with metrics enabled, README read-through, CI green.
+2. Chunked InstallSnapshot.
+3. Segmented WAL (avoid rewriting the retained suffix on snapshot).
+4. Optional Grafana dashboard JSON for the metrics (the otel project in
+   this batch covers Grafana provisioning; keep this one Prometheus-only
+   unless time allows).
 
 ## Notes for the next session
 
@@ -86,4 +127,5 @@ membership churn (~15 changes per run, one with partitions + drops).
   `raft-kv-store:local`, then `docker compose up -d --no-build` and
   `./scripts/smoke.sh`.
 - Raft harness `c.join(id)` starts a joining node; `kvCluster` lin tests can
-  take any `nemesis`.
+  take any `nemesis` (`transferNemesis`, `membershipNemesis`, ...).
+- Docker Hub may answer 429 to the sandbox; gcr.io (distroless) worked.

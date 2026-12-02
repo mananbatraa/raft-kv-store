@@ -5,8 +5,9 @@ implementation of the **Raft consensus algorithm written from scratch** (no
 etcd/raft or hashicorp/raft). It includes leader election with pre-vote and
 check-quorum, log replication with fast conflict backtracking, a
 **write-ahead log with group commit**, snapshots with log compaction,
-**single-server membership changes** with learner catch-up, and
-**linearizable reads via ReadIndex**.
+**single-server membership changes** with learner catch-up,
+**leadership transfer** (TimeoutNow), **linearizable reads via ReadIndex**,
+and **Prometheus metrics** with alert rules.
 It is tested against a fault-injecting simulated network, and every
 concurrent history is checked for **linearizability with
 [porcupine](https://github.com/anishathalye/porcupine)**, Jepsen-style.
@@ -17,9 +18,10 @@ $ go run ./cmd/kvctl put greeting hello
 OK
 $ go run ./cmd/kvctl get greeting
 hello
-$ docker compose stop n2            # kill the leader; a new one takes over
+$ docker compose stop n2            # stop the leader; it hands off first
 $ go run ./cmd/kvctl append greeting ", world"
 hello, world
+$ go run ./cmd/kvctl transfer-leader n3                 # move leadership
 $ docker compose --profile join up -d n4                # a spare server
 $ go run ./cmd/kvctl add-member n4 http://n4:8080       # grow to 4 voters
 $ go run ./cmd/kvctl remove-member n1                   # shrink again
@@ -34,11 +36,13 @@ $ go run ./cmd/kvctl remove-member n1                   # shrink again
 | Persistence | Append-only **write-ahead log** (CRC-framed records, torn-tail recovery, corruption detection); **group commit**: concurrent proposals share one fsync, and the leader replicates before its own fsync finishes (thesis §10.2.1); followers fsync before acknowledging |
 | Snapshots | Service-driven snapshots when the WAL exceeds a threshold, log compaction (WAL rewrite), `InstallSnapshot` for lagging followers, crash between snapshot and WAL rewrite reconciled on restart |
 | Membership | **Single-server add/remove** (thesis §4.1) through the log; new servers catch up as **non-voting learners** first; a leader can remove itself; uncommitted changes revert when overwritten; admin API + `kvctl add-member/remove-member` |
+| Leadership transfer | **TimeoutNow** (thesis §3.10): the leader stops taking writes, catches the target up and tells it to campaign at once; abandoned after an election timeout. Used by `POST /v1/leader/transfer` / `kvctl transfer-leader`, on `SIGTERM` (graceful shutdown) and when a leader removes itself |
+| Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI |
 | Reads | **ReadIndex** (linearizable, no log write), log reads (linearizable, slower), stale local reads (fast, any node) |
 | KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent) |
 | Exactly-once writes | Client ID + sequence number dedup table, replicated and included in snapshots, deterministic bounded eviction |
 | API | JSON over HTTP; followers answer `421` with the leader's address; Go client follows hints and retries safely |
-| Testing | Simulated network (partitions, drops, delays, reordering, black holes, crashes), seeded and replayable; porcupine linearizability checker, including under **membership churn**; WAL fuzz test; race detector in CI; docker-compose smoke test with leader failover and adding/removing a server |
+| Testing | Simulated network (partitions, drops, delays, reordering, black holes, crashes), seeded and replayable; porcupine linearizability checker, including under **membership churn** and **leadership transfers**; WAL fuzz test; race detector in CI; docker-compose smoke test with leader failover, adding/removing a server, leadership transfer and metrics |
 
 ## Architecture
 
@@ -48,7 +52,8 @@ flowchart LR
         C[Go client / kvctl / kvbench]
     end
     subgraph Node["kvnode (one per replica)"]
-        API[server: HTTP API<br/>/v1/kv/key, /v1/members, /v1/status]
+        API[server: HTTP API<br/>/v1/kv/key, /v1/members,<br/>/v1/leader/transfer, /metrics]
+        M[metrics<br/>Prometheus registry]
         KV[kv.Server<br/>state machine, dedup,<br/>waiters, snapshots]
         R[raft.Node<br/>election, replication,<br/>membership, ReadIndex]
         P[persister<br/>group commit]
@@ -62,8 +67,10 @@ flowchart LR
     R -- "new entries" --> P
     P -- "one fsync per batch" --> S
     R -- "votes, follower appends, snapshots" --> S
-    R <-- "RequestVote / AppendEntries / InstallSnapshot" --> T
+    R <-- "RequestVote / AppendEntries /<br/>InstallSnapshot / TimeoutNow" --> T
     T <--> Peers[(other replicas)]
+    M -. "times WAL appends, RPCs,<br/>reads Status at scrape" .- R
+    Prom[(Prometheus)] -- "GET /metrics" --> API
 ```
 
 A write goes: client → leader's API → `kv.Server.Propose` → `raft.Node.Propose`
@@ -81,6 +88,14 @@ rounds until a round completes within an election timeout → it appends a
 configuration entry, which every node uses as soon as it is in its log → the
 change commits under the new configuration.
 
+A leadership transfer goes: `POST /v1/leader/transfer` on the leader → the
+leader refuses new proposals (`503`, clients retry) → it replicates until
+the target's log matches its own → it sends `TimeoutNow` → the target starts
+an election immediately in the next term, skipping pre-vote, and wins
+because its log is as up-to-date as any → the old leader steps down on the
+higher term. If the target has not won within an election timeout, the
+transfer is abandoned and the old leader takes writes again.
+
 A linearizable read goes: leader records its commit index → confirms it is
 still leader with one heartbeat round acknowledged by a majority → waits until
 the state machine has applied that index → reads local state. No log entry,
@@ -90,10 +105,12 @@ no disk write.
 
 | Path | Responsibility |
 |------|----------------|
-| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries, InstallSnapshot), `membership.go` (configuration changes, learners), `readindex.go`, `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
+| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries, InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
 | `kv/` | Replicated state machine (`statemachine.go`) and the server that drives it through Raft (`server.go`) |
 | `simnet/` | In-process fault-injecting network used by the tests |
 | `internal/lincheck/` | Porcupine model and history recorder |
+| `internal/metrics/` | Prometheus registry, scrape-time state collector, timing decorators for Storage and Transport |
+| `deploy/prometheus/` | Scrape config, alert rules and `promtool` rule tests |
 | `transport/httpraft/` | Raft RPCs over HTTP (gob bodies) |
 | `server/` | Client-facing JSON HTTP API |
 | `client/` | Go client with leader discovery, retries and idempotent writes |
@@ -105,7 +122,8 @@ no disk write.
 
 ```sh
 docker compose up -d --build            # nodes on localhost:8081-8083
-./scripts/smoke.sh                       # write, failover, restart, add/remove n4
+./scripts/smoke.sh                       # write, failover, restart, add/remove n4, transfer, metrics
+docker compose --profile monitoring up -d  # Prometheus with alert rules on localhost:9090
 docker compose -f docker-compose.yml -f docker-compose.5node.yml up -d   # 5 nodes
 ```
 
@@ -124,6 +142,7 @@ done
   -peers n1=http://localhost:8081,n2=http://localhost:8082,n3=http://localhost:8083,n4=http://localhost:8084 &
 ./bin/kvctl add-member n4 http://localhost:8084
 ./bin/kvctl members
+./bin/kvctl transfer-leader n2         # or no ID: the most up-to-date voter
 ```
 
 A server started with `-join` never campaigns and waits to be added; once a
@@ -141,16 +160,19 @@ are ignored on restart (addresses in `-peers` are still used to reach peers).
 | `DELETE /v1/kv/{key}` | | `200 {"found": existed}` |
 | `GET /v1/members` | | `{"members":[{"id","addr"}],"leader_id"}` |
 | `POST /v1/members` | `{"id":"n4","addr":"http://n4:8080"}` | `200` once the server has caught up and the change has committed |
-| `DELETE /v1/members/{id}` | | `200` once committed (removing the leader makes it step down) |
+| `DELETE /v1/members/{id}` | | `200` once committed (removing the leader makes it step down and hand off) |
+| `POST /v1/leader/transfer` | optional `{"target":"n2"}` | `200` with members and the new `leader_id` once the target has won |
+| `GET /metrics` | | Prometheus text format |
 | `GET /v1/status` | | node role, term, leader, commit/applied/stable index, snapshot index, WAL size, members |
 | `GET /healthz` | | `200` |
 
 Writes accept `X-Client-ID` and `X-Request-Seq` headers; a retried request
 with the same pair is applied at most once and returns the original result.
 Errors: `421` not leader (body has `leader_id` and `leader_addr`), `503`
-leadership lost mid-request (safe to retry), `504` no quorum in time,
-`409` another membership change is in progress (retry), `400` invalid
-membership change.
+leadership lost mid-request or being transferred (safe to retry), `504` no
+quorum in time, `409` another membership change is in progress or a
+leadership transfer did not complete (retry), `400` invalid membership
+change or transfer target.
 
 ### Configuration (environment, flags override)
 
@@ -197,6 +219,20 @@ it disrupting the term), remove the leader, revert an uncommitted change made
 by an isolated leader (`ErrConfigChangeLost`), refuse concurrent changes, and
 give up cleanly on an unreachable new server.
 
+**Leadership transfer tests** (`raft/transfer_test.go`) move leadership to a
+named follower in under an election timeout with exactly one new term, pick
+the most up-to-date voter when no target is given, catch up a target that
+was 20 entries behind before sending `TimeoutNow`, give up on an unreachable
+target after an election timeout (refusing proposals meanwhile, then serving
+again), reject transfers from followers and to non-members, and check that a
+leader that removes itself hands off within a round trip.
+
+**Metrics tests** (`internal/metrics/`) check every scrape-time gauge
+against a known status, lint the registry, check the WAL and RPC decorators
+(including that the HTTP transport keeps learning peer addresses through the
+wrapper), and scrape a live 3-node cluster to check that request metrics are
+labelled by route, never by key.
+
 **Storage tests** (`raft/storage_test.go`) run one contract against the
 memory and WAL storage, cut the last WAL record in half (torn write), flip a
 byte mid-file (must be reported, not silently truncated), fuzz the WAL
@@ -220,6 +256,8 @@ time, and check the history with porcupine:
 | `TestLinearizableSnapshots` | crashes + 4 KB snapshot threshold | ~108,000 |
 | `TestLinearizableMembershipChanges` | remove a random member (sometimes the leader) and add it back, ~15 changes in 5 s | ~95,000 |
 | `TestLinearizableMembershipAndPartitions` | membership churn + partitions + unreliable network + snapshots | ~900 |
+| `TestLinearizableLeadershipTransfers` | leadership moved to a random voter every 50–250 ms, ~20 transfers in 4 s | ~26,000 |
+| `TestLinearizableTransfersAndPartitions` | transfers + partitions + unreliable network + snapshots | ~550 |
 | `TestLinearizableEverything` | drops, partitions, crashes and snapshots at once, 5 nodes, 7 clients | ~1,000 |
 
 Writes whose outcome a client never learns are recorded as "may have taken
@@ -259,6 +297,19 @@ state-machine overhead; `make bench`, parallel clients):
 
 **ReadIndex is still the cheapest linearizable read**: it costs one
 heartbeat round instead of a log append, an fsync on a majority and an apply.
+
+**Failover with and without leadership transfer** (docker-compose cluster,
+300 ms election timeout; time from the stop/kill command until another node
+accepts a write, three runs each):
+
+| How the leader goes away | Time to first accepted write |
+|---|---|
+| `docker compose kill` (crash: followers wait out the election timeout) | 400–506 ms |
+| `docker compose stop` (SIGTERM: leader transfers first) | 119–130 ms |
+
+Most of the graceful number is the `docker compose stop` command itself; the
+node's log shows the hand-off taking about 5 ms from `SIGTERM` to the new
+leader's first heartbeat.
 
 ## Design decisions
 
@@ -302,6 +353,17 @@ heartbeat round instead of a log append, an fsync on a majority and an apply.
   its own term (the fix for the bug Ongaro reported in 2015), and new
   servers catch up as learners first so adding an empty server never stalls
   commits.
+- **Leadership transfer refuses writes while in flight.** Accepting
+  proposals during a transfer would let the leader's log run ahead of the
+  target's, so `TimeoutNow` could never be sent (or the target would lose
+  the election). The window is one round trip; a `503` makes clients retry
+  on the new leader. `ErrTransferInProgress` wraps `ErrNotLeader`, so code
+  that already handles "not leader" does the right thing.
+- **Metrics without coupling Raft to Prometheus.** The `raft` package has
+  no metrics dependency: state is read through `Status()` at scrape time,
+  and latencies come from decorators around the `Storage` and `Transport`
+  interfaces the node already uses. HTTP metrics are labelled by route
+  pattern, so keys never become label values.
 - **Storage failure is fatal.** A node that cannot persist cannot safely vote
   or acknowledge entries, so it panics (as etcd does) rather than continuing.
 - **HTTP + gob for peer RPCs.** No code generation, binary-safe, and one
@@ -312,10 +374,9 @@ heartbeat round instead of a log append, an fsync on a majority and an apply.
 
 ## Limitations and roadmap
 
-- No leadership transfer yet: removing or stopping the leader costs one
-  election timeout of unavailability.
 - Snapshots are sent in one RPC (fine for this store's data sizes; chunking
   would be needed for very large state).
 - The WAL is one file rewritten at each snapshot rather than segments.
-- No Prometheus metrics endpoint yet (`/v1/status` has the raw numbers).
+- A crashed (rather than stopped) leader still costs an election timeout;
+  leases could shorten that at the price of depending on clock drift.
 - Keys may not contain `/` in the HTTP API.
