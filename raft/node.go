@@ -175,6 +175,10 @@ type Node struct {
 	transferTarget   string
 	transferDeadline time.Time
 	transferSent     bool
+
+	// Counters for Status.
+	campaigns    uint64
+	electionsWon uint64
 }
 
 // NewNode restores a node from cfg.Storage and starts its background
@@ -276,6 +280,8 @@ func (n *Node) Status() Status {
 		Peers:         memberIDs(n.members),
 		Members:       slices.Clone(n.members),
 		Learners:      slices.Sorted(maps.Keys(n.learners)),
+		Campaigns:     n.campaigns,
+		ElectionsWon:  n.electionsWon,
 	}
 }
 
@@ -530,6 +536,7 @@ func (n *Node) becomeFollower(term uint64) {
 
 func (n *Node) becomeLeader() {
 	n.log.Debug("became leader", "term", n.currentTerm)
+	n.electionsWon++
 	n.role = Leader
 	n.leaderID = n.id
 	now := time.Now()

@@ -102,6 +102,10 @@ type Status struct {
 	Peers         []string `json:"peers"`
 	Members       []Member `json:"members"`
 	Learners      []string `json:"learners,omitempty"`
+	// Campaigns counts elections this node started (not pre-votes);
+	// ElectionsWon counts the ones it won. Both reset on restart.
+	Campaigns    uint64 `json:"campaigns"`
+	ElectionsWon uint64 `json:"elections_won"`
 }
 
 // Errors returned by Node methods.

@@ -58,6 +58,16 @@ type Options struct {
 	// RequestTimeout bounds each client request (default 3s).
 	RequestTimeout time.Duration
 	Logger         *slog.Logger
+	// Observer, when set, is told about every client API request.
+	Observer RequestObserver
+	// Metrics, when set, is served at GET /metrics.
+	Metrics http.Handler
+}
+
+// RequestObserver records client API requests, labelled by route pattern
+// (never by raw path, which would give each key its own time series).
+type RequestObserver interface {
+	ObserveRequest(route string, status int, d time.Duration)
 }
 
 // API is the HTTP front end of a node.
@@ -81,24 +91,53 @@ func New(store Store, raftHandler raft.Handler, opts Options) *API {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	a := &API{store: store, opts: opts, log: opts.Logger, mux: http.NewServeMux()}
-	a.mux.HandleFunc("GET /v1/kv/{key}", a.handleGet)
-	a.mux.HandleFunc("PUT /v1/kv/{key}", a.handlePut)
-	a.mux.HandleFunc("DELETE /v1/kv/{key}", a.handleDelete)
-	a.mux.HandleFunc("POST /v1/kv/{key}", a.handlePost)
-	a.mux.HandleFunc("GET /v1/status", a.handleStatus)
+	a.handle("GET /v1/kv/{key}", a.handleGet)
+	a.handle("PUT /v1/kv/{key}", a.handlePut)
+	a.handle("DELETE /v1/kv/{key}", a.handleDelete)
+	a.handle("POST /v1/kv/{key}", a.handlePost)
+	a.handle("GET /v1/status", a.handleStatus)
 	if opts.Membership != nil {
-		a.mux.HandleFunc("GET /v1/members", a.handleMembers)
-		a.mux.HandleFunc("POST /v1/members", a.handleAddMember)
-		a.mux.HandleFunc("DELETE /v1/members/{id}", a.handleRemoveMember)
-		a.mux.HandleFunc("POST /v1/leader/transfer", a.handleTransfer)
+		a.handle("GET /v1/members", a.handleMembers)
+		a.handle("POST /v1/members", a.handleAddMember)
+		a.handle("DELETE /v1/members/{id}", a.handleRemoveMember)
+		a.handle("POST /v1/leader/transfer", a.handleTransfer)
 	}
 	a.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	if opts.Metrics != nil {
+		a.mux.Handle("GET /metrics", opts.Metrics)
+	}
 	if raftHandler != nil {
 		a.mux.Handle("/raft/", httpraft.Handler(raftHandler))
 	}
 	return a
+}
+
+// handle registers fn for pattern, instrumented when an Observer is set.
+func (a *API) handle(pattern string, fn http.HandlerFunc) {
+	obs := a.opts.Observer
+	if obs == nil {
+		a.mux.HandleFunc(pattern, fn)
+		return
+	}
+	a.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+		fn(sw, r)
+		obs.ObserveRequest(pattern, sw.status, time.Since(start))
+	})
+}
+
+// statusWriter remembers the status code written through it.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
 }
 
 // ServeHTTP implements http.Handler.

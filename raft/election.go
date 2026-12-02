@@ -32,6 +32,7 @@ func (n *Node) preVote() {
 
 // campaign starts a real election in a new term. Caller holds mu.
 func (n *Node) campaign() {
+	n.campaigns++
 	n.currentTerm++
 	n.role = Candidate
 	n.votedFor = n.id

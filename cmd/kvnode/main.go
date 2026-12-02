@@ -1,5 +1,6 @@
 // Command kvnode runs one replica of the raft-kv-store cluster. It serves the
-// client API (/v1/...) and Raft RPCs (/raft/...) on a single HTTP listener.
+// client API (/v1/...), Raft RPCs (/raft/...) and Prometheus metrics
+// (/metrics) on a single HTTP listener.
 //
 // Configuration comes from KV_* environment variables; flags override them.
 // See README.md for the full list.
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/mananbatraa/raft-kv-store/internal/config"
+	"github.com/mananbatraa/raft-kv-store/internal/metrics"
 	"github.com/mananbatraa/raft-kv-store/kv"
 	"github.com/mananbatraa/raft-kv-store/raft"
 	"github.com/mananbatraa/raft-kv-store/server"
@@ -60,13 +62,14 @@ func run() error {
 		return err
 	}
 	defer storage.Close() // runs after srv.Stop below
+	m := metrics.New()
 	srv, err := kv.NewServer(kv.Config{
 		Raft: raft.Config{
 			ID:                cfg.ID,
 			Peers:             cfg.PeerIDs(),
 			Join:              cfg.Join,
-			Transport:         httpraft.NewTransport(cfg.Peers),
-			Storage:           storage,
+			Transport:         m.Transport(httpraft.NewTransport(cfg.Peers)),
+			Storage:           m.Storage(storage),
 			ElectionTimeout:   cfg.ElectionTimeout,
 			HeartbeatInterval: cfg.HeartbeatInterval,
 			RPCTimeout:        cfg.RPCTimeout,
@@ -79,10 +82,12 @@ func run() error {
 		return err
 	}
 	defer srv.Stop()
+	m.SetSource(srv)
 
 	api := server.New(srv, srv.Node(), server.Options{
 		Peers: cfg.Peers, Membership: srv.Node(), DefaultReadMode: cfg.ReadMode,
 		RequestTimeout: cfg.RequestTimeout, Logger: logger,
+		Observer: m, Metrics: m.Handler(),
 	})
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
