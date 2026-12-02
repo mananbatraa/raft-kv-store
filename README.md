@@ -7,7 +7,8 @@ check-quorum, log replication with fast conflict backtracking, a
 **write-ahead log with group commit**, snapshots with log compaction,
 **single-server membership changes** with learner catch-up,
 **leadership transfer** (TimeoutNow), **linearizable reads via ReadIndex**,
-and **Prometheus metrics** with alert rules.
+and **Prometheus metrics** with alert rules and a provisioned **Grafana
+dashboard**.
 It is tested against a fault-injecting simulated network, and every
 concurrent history is checked for **linearizability with
 [porcupine](https://github.com/anishathalye/porcupine)**, Jepsen-style.
@@ -37,7 +38,7 @@ $ go run ./cmd/kvctl remove-member n1                   # shrink again
 | Snapshots | Service-driven snapshots when the WAL exceeds a threshold, log compaction (WAL rewrite), chunked, resumable `InstallSnapshot` for lagging followers, crash between snapshot and WAL rewrite reconciled on restart |
 | Membership | **Single-server add/remove** (thesis §4.1) through the log; new servers catch up as **non-voting learners** first; a leader can remove itself; uncommitted changes revert when overwritten; admin API + `kvctl add-member/remove-member` |
 | Leadership transfer | **TimeoutNow** (thesis §3.10): the leader stops taking writes, catches the target up and tells it to campaign at once; abandoned after an election timeout. Used by `POST /v1/leader/transfer` / `kvctl transfer-leader`, on `SIGTERM` (graceful shutdown) and when a leader removes itself |
-| Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI |
+| Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI; provisioned **Grafana dashboard** (24 panels); a test checks every dashboard and alert query against the series a node really exports |
 | Reads | **ReadIndex** (linearizable, no log write), log reads (linearizable, slower), stale local reads (fast, any node) |
 | KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent) |
 | Exactly-once writes | Client ID + sequence number dedup table, replicated and included in snapshots, deterministic bounded eviction |
@@ -71,6 +72,7 @@ flowchart LR
     T <--> Peers[(other replicas)]
     M -. "times WAL appends, RPCs,<br/>reads Status at scrape" .- R
     Prom[(Prometheus)] -- "GET /metrics" --> API
+    Graf[(Grafana)] -- "PromQL" --> Prom
 ```
 
 A write goes: client → leader's API → `kv.Server.Propose` → `raft.Node.Propose`
@@ -123,9 +125,31 @@ no disk write.
 ```sh
 docker compose up -d --build            # nodes on localhost:8081-8083
 ./scripts/smoke.sh                       # write, failover, restart, add/remove n4, transfer, metrics
-docker compose --profile monitoring up -d  # Prometheus with alert rules on localhost:9090
+docker compose --profile monitoring up -d  # Prometheus (:9090) + Grafana (:3000)
+./scripts/monitoring-smoke.sh              # targets up, rules loaded, dashboard live
 docker compose -f docker-compose.yml -f docker-compose.5node.yml up -d   # 5 nodes
 ```
+
+### Dashboard
+
+`docker compose --profile monitoring up -d` starts Prometheus (scraping every
+node, with the alert rules) and Grafana with the dashboard provisioned as the
+home page at <http://localhost:3000> (anonymous read-only access). The
+screenshot below is a real run: 8 `kvbench` clients for 2.5 minutes, a
+leadership transfer from n1 to n2 about 80 s in, then `docker compose kill
+n2` (the leader, no hand-off) and a restart 15 s later. The orange
+bands are leader changes; n2 catching up after the restart shows as the
+~30,000-entry spike in follower lag and the `install_snapshot` RPCs. The
+benchmark finished with 511,569 operations and 0 errors.
+
+![Grafana dashboard during a leadership transfer and a leader crash](docs/grafana-dashboard.png)
+
+Rows: **Cluster** (current leader, term, members, learners, elections,
+leader by node, commit throughput), **Replication** (commit index, follower
+lag, apply lag, RPC p99 latency and errors by type), **Client API** (requests
+by route and status, p50/p99 latency), **Storage** (WAL fsync p50/p99,
+group-commit batch size, WAL size, snapshots, keys). `cluster` and
+`instance` variables filter every panel.
 
 ### Locally
 
@@ -241,7 +265,15 @@ leader that removes itself hands off within a round trip.
 against a known status, lint the registry, check the WAL and RPC decorators
 (including that the HTTP transport keeps learning peer addresses through the
 wrapper), and scrape a live 3-node cluster to check that request metrics are
-labelled by route, never by key.
+labelled by route, never by key. `queries_test.go` extracts every PromQL
+expression from the Grafana dashboard (panels, variables, annotations) and
+the alert rules and checks each `raftkv_*` series name, label matcher and
+`by`/`on` label against what a node's registry actually exports, so renaming
+a metric fails `go test` instead of leaving an empty panel or a silent alert
+(a companion test makes sure the checker rejects typos). In CI,
+`scripts/monitoring-smoke.sh` starts Prometheus and Grafana next to the
+cluster and checks all three nodes are scraped, the rules load, and the
+dashboard is provisioned and returns data through Grafana's datasource.
 
 **Storage tests** (`raft/storage_test.go`) run one contract against the
 memory and WAL storage, cut the last WAL record in half (torn write), flip a
