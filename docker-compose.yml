@@ -6,6 +6,10 @@
 # waits to be added:
 #   docker compose --profile join up -d n4
 #   go run ./cmd/kvctl add-member n4 http://n4:8080
+#
+# Prometheus (scraping /metrics on every node, with alert rules) is under
+# the monitoring profile, on localhost:9090:
+#   docker compose --profile monitoring up -d
 x-node: &node
   build: .
   image: raft-kv-store:local
@@ -47,6 +51,12 @@ services:
       KV_PEERS: n1=http://n1:8080,n2=http://n2:8080,n3=http://n3:8080,n4=http://n4:8080
     ports: ["8084:8080"]
     volumes: ["n4-data:/data"]
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    ports: ["9090:9090"]
+    volumes: ["./deploy/prometheus:/etc/prometheus:ro"]
 
 volumes:
   n1-data:

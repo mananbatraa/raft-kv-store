@@ -1,0 +1,52 @@
+groups:
+  - name: raftkv
+    rules:
+      # Exactly one reachable node should claim leadership.
+      - alert: RaftNoLeader
+        expr: sum by (cluster) (raftkv_raft_is_leader) == 0
+        for: 15s
+        labels: { severity: page }
+        annotations:
+          summary: "No Raft leader in {{ $labels.cluster }}"
+          description: "No node has reported itself leader for 15s; writes and linearizable reads are failing."
+
+      - alert: RaftTooManyElections
+        expr: sum by (cluster) (increase(raftkv_raft_campaigns_total[5m])) > 10
+        labels: { severity: ticket }
+        annotations:
+          summary: "Frequent elections in {{ $labels.cluster }}"
+          description: "{{ $value }} elections in 5 minutes. Check network latency against KV_ELECTION_TIMEOUT and disk fsync times."
+
+      - alert: RaftApplyLagHigh
+        expr: raftkv_raft_apply_lag_entries > 1000
+        for: 1m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.instance }} is {{ $value }} entries behind applying"
+
+      - alert: RaftFollowerBehind
+        expr: |
+          max by (cluster) (raftkv_raft_commit_index)
+            - on (cluster) group_right raftkv_raft_commit_index > 5000
+        for: 2m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.instance }} trails the cluster's commit index by {{ $value }} entries"
+
+      - alert: RaftSlowFsync
+        expr: |
+          histogram_quantile(0.99, sum by (le, instance) (rate(raftkv_wal_append_duration_seconds_bucket[5m]))) > 0.05
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "p99 WAL fsync on {{ $labels.instance }} is {{ $value | humanizeDuration }}"
+          description: "Slow disks delay commits on the leader and acknowledgements on followers."
+
+      - alert: KVHighErrorRate
+        expr: |
+          sum by (instance) (rate(raftkv_http_requests_total{code=~"5.."}[5m]))
+            / sum by (instance) (rate(raftkv_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of requests on {{ $labels.instance }} fail with 5xx"

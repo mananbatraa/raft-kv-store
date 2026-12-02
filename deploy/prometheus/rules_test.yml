@@ -1,0 +1,36 @@
+# promtool test rules rules_test.yml
+rule_files: [rules.yml]
+evaluation_interval: 5s
+tests:
+  - interval: 5s
+    input_series:
+      - series: 'raftkv_raft_is_leader{cluster="local",instance="n1:8080"}'
+        values: '1 1 1 0 0 0 0 0 0 0 0'
+      - series: 'raftkv_raft_is_leader{cluster="local",instance="n2:8080"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 10s
+        alertname: RaftNoLeader
+        exp_alerts: []
+      - eval_time: 50s
+        alertname: RaftNoLeader
+        exp_alerts:
+          - exp_labels: { severity: page, cluster: local }
+            exp_annotations:
+              summary: "No Raft leader in local"
+              description: "No node has reported itself leader for 15s; writes and linearizable reads are failing."
+  - interval: 15s
+    input_series:
+      - series: 'raftkv_raft_commit_index{cluster="local",instance="n1:8080"}'
+        values: '0+1000x20'
+      - series: 'raftkv_raft_commit_index{cluster="local",instance="n2:8080"}'
+        values: '0+1000x20'
+      - series: 'raftkv_raft_commit_index{cluster="local",instance="n3:8080"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RaftFollowerBehind
+        exp_alerts:
+          - exp_labels: { severity: ticket, cluster: local, instance: "n3:8080" }
+            exp_annotations:
+              summary: "n3:8080 trails the cluster's commit index by 20000 entries"

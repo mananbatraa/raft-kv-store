@@ -32,9 +32,17 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
+      - name: Validate Prometheus config and alert rules
+        run: |
+          promtool() {
+            docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" -w /etc/prometheus \
+              --entrypoint promtool prom/prometheus:v3.5.0 "$@"
+          }
+          promtool check config prometheus.yml
+          promtool test rules rules_test.yml
       - name: Build and start the 3-node cluster
         run: docker compose up -d --build
-      - name: Smoke test (writes, follower redirect, leader failover, restart)
+      - name: Smoke test (writes, failover, restart, membership, transfer, metrics)
         run: ./scripts/smoke.sh
       - name: Logs on failure
         if: failure()

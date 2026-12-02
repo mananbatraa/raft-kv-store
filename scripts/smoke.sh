@@ -104,4 +104,8 @@ curl -fsS -X POST -H 'Content-Type: application/json' --data "{\"target\":\"${NO
   "localhost:${PORTS[$L]}/v1/leader/transfer" >/dev/null
 [ "$(leader_index)" = "$T" ] || { echo "leadership did not move to ${NODES[$T]}" >&2; exit 1; }
 put "${PORTS[$T]}" after-transfer ok
+# Metrics: the leader reports itself and its WAL appends.
+metrics=$(curl -fsS "localhost:${PORTS[$T]}/metrics")
+grep -q '^raftkv_raft_is_leader 1$' <<<"$metrics" || { echo "leader metrics missing" >&2; exit 1; }
+grep -q '^raftkv_wal_append_duration_seconds_count ' <<<"$metrics" || { echo "WAL metrics missing" >&2; exit 1; }
 echo "smoke test passed"
