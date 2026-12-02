@@ -14,7 +14,7 @@ func (n *Node) preVote() {
 	n.role = PreCandidate
 	n.leaderID = ""
 	n.resetElectionTimer()
-	if len(n.peers) == 0 {
+	if n.quorum() == 1 {
 		n.campaign()
 		return
 	}
@@ -39,7 +39,7 @@ func (n *Node) campaign() {
 	n.persistHardState()
 	n.resetElectionTimer()
 	n.log.Debug("starting election", "term", n.currentTerm)
-	if len(n.peers) == 0 {
+	if n.quorum() == 1 {
 		n.becomeLeader()
 		return
 	}
@@ -58,7 +58,10 @@ func (n *Node) campaign() {
 func (n *Node) gatherVotes(args *RequestVoteArgs, stillValid func() bool, won func()) {
 	votes := 1
 	done := false
-	for _, p := range n.peers {
+	for _, m := range n.members {
+		if m.ID == n.id {
+			continue
+		}
 		go func(peer string) {
 			ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 			defer cancel()
@@ -86,7 +89,7 @@ func (n *Node) gatherVotes(args *RequestVoteArgs, stillValid func() bool, won fu
 				done = true
 				won()
 			}
-		}(p)
+		}(m.ID)
 	}
 }
 

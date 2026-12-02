@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -431,6 +432,78 @@ func bothNemeses(c *kvCluster, stop <-chan struct{}) {
 	go func() { defer wg.Done(); partitionNemesis(c, stop) }()
 	go func() { defer wg.Done(); crashNemesis(c, stop) }()
 	wg.Wait()
+}
+
+// membershipNemesis keeps changing the configuration: it removes a random
+// member (sometimes the leader) and adds it back, so the cluster alternates
+// between four and five voters while clients run. Removed servers keep
+// running, as they would during a real replacement.
+func membershipNemesis(changes *atomic.Int64) nemesis {
+	return func(c *kvCluster, stop <-chan struct{}) {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Duration(100+c.randIntn(300)) * time.Millisecond):
+			}
+			var leader *raft.Node
+			for _, id := range c.ids {
+				if srv := c.server(id); srv != nil {
+					if _, ok := srv.Node().State(); ok {
+						leader = srv.Node()
+					}
+				}
+			}
+			if leader == nil {
+				continue
+			}
+			members := map[string]bool{}
+			for _, m := range leader.Members() {
+				members[m.ID] = true
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			var err error
+			if len(members) < len(c.ids) {
+				for _, id := range c.ids {
+					if !members[id] {
+						err = leader.AddMember(ctx, raft.Member{ID: id})
+						break
+					}
+				}
+			} else {
+				err = leader.RemoveMember(ctx, c.ids[c.randIntn(len(c.ids))])
+			}
+			cancel()
+			if err == nil {
+				changes.Add(1)
+			}
+		}
+	}
+}
+
+func TestLinearizableMembershipChanges(t *testing.T) {
+	var changes atomic.Int64
+	runLinearizability(t, linOpts{nodes: 5, clients: 5, reliable: true, duration: 5 * time.Second,
+		nemesis: membershipNemesis(&changes), minOps: 50})
+	t.Logf("%d membership changes", changes.Load())
+	if changes.Load() < 4 {
+		t.Fatalf("only %d membership changes succeeded", changes.Load())
+	}
+}
+
+// TestLinearizableMembershipAndPartitions changes the configuration over an
+// unreliable, partitioning network with snapshots.
+func TestLinearizableMembershipAndPartitions(t *testing.T) {
+	var changes atomic.Int64
+	member := membershipNemesis(&changes)
+	runLinearizability(t, linOpts{nodes: 5, clients: 5, reliable: false, maxRaft: 4000, duration: 6 * time.Second,
+		nemesis: func(c *kvCluster, stop <-chan struct{}) {
+			done := make(chan struct{})
+			go func() { defer close(done); partitionNemesis(c, stop) }()
+			member(c, stop)
+			<-done
+		}, minOps: 30})
+	t.Logf("%d membership changes", changes.Load())
 }
 
 func TestLinearizableReliable(t *testing.T) {

@@ -2,23 +2,25 @@ package raft
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
 // replicator owns the replication stream to one peer. It keeps at most one
 // RPC in flight; entries proposed while an RPC is outstanding are batched
 // into the next one. It wakes on proposals, heartbeats and read requests.
-func (n *Node) replicator(peer string) {
+// The replicator exits when ctx is cancelled: on Stop, or when peer leaves
+// the configuration.
+func (n *Node) replicator(ctx context.Context, peer string, trigger <-chan struct{}) {
 	defer n.wg.Done()
-	trigger := n.triggers[peer]
 	for {
 		select {
-		case <-n.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-trigger:
 		}
 		for n.replicateOnce(peer) {
-			if n.ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 		}
@@ -31,6 +33,10 @@ func (n *Node) replicator(peer string) {
 func (n *Node) replicateOnce(peer string) bool {
 	n.mu.Lock()
 	if n.stopped || n.role != Leader {
+		n.mu.Unlock()
+		return false
+	}
+	if _, ok := n.nextIndex[peer]; !ok { // removed from the configuration
 		n.mu.Unlock()
 		return false
 	}
@@ -67,7 +73,7 @@ func (n *Node) sendAppend(peer string, term, seq uint64) bool {
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.handleReplyTerm(reply.Term, term) {
+	if !n.handleReplyTerm(reply.Term, term) || !n.isTarget(peer) {
 		return false
 	}
 	n.ack(peer, seq)
@@ -113,7 +119,7 @@ func (n *Node) sendSnapshot(peer string, term, seq uint64) bool {
 	args := &InstallSnapshotArgs{
 		Term: term, LeaderID: n.id,
 		LastIncludedIndex: n.firstIndex(), LastIncludedTerm: n.entries[0].Term,
-		Data: n.snapshot,
+		Members: n.snapMembers, Data: n.snapshot,
 	}
 	n.mu.Unlock()
 
@@ -127,7 +133,7 @@ func (n *Node) sendSnapshot(peer string, term, seq uint64) bool {
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.handleReplyTerm(reply.Term, term) {
+	if !n.handleReplyTerm(reply.Term, term) || !n.isTarget(peer) {
 		return false
 	}
 	n.ack(peer, seq)
@@ -154,6 +160,13 @@ func (n *Node) handleReplyTerm(replyTerm, sentTerm uint64) bool {
 		return false
 	}
 	return n.role == Leader && n.currentTerm == sentTerm
+}
+
+// isTarget reports whether peer is still a replication target. Caller
+// holds mu.
+func (n *Node) isTarget(peer string) bool {
+	_, ok := n.replicators[peer]
+	return ok
 }
 
 // ack records that peer acknowledged us as leader for an RPC sent when the
@@ -212,6 +225,9 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 			n.truncateFrom(e.Index)
 		}
 		n.entries = append(n.entries, entries[i:]...)
+		if slices.ContainsFunc(entries[i:], func(e Entry) bool { return e.Type == EntryConfig }) {
+			n.reloadConfig()
+		}
 		break
 	}
 	// Everything we acknowledge must be durable, including matching entries
@@ -226,6 +242,7 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 		if newCommit > n.commitIndex {
 			n.commitIndex = newCommit
 			n.applyCond.Broadcast()
+			n.notifyProgress()
 		}
 	}
 	reply.Success = true
@@ -248,7 +265,12 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 	}
 	n.compact(args.LastIncludedIndex, args.LastIncludedTerm)
 	n.snapshot = args.Data
+	if args.Members != nil {
+		n.snapMembers = args.Members
+	}
+	n.reloadConfig()
 	n.commitIndex = args.LastIncludedIndex
+	n.notifyProgress()
 	n.persistSnapshot()
 	if n.lastApplied < args.LastIncludedIndex {
 		n.pendingSnapshot = &ApplyMsg{

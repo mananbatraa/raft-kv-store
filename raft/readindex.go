@@ -54,7 +54,7 @@ func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 	}
 
 	index := n.commitIndex
-	if len(n.peers) == 0 {
+	if n.quorum() == 1 && n.isVoter(n.id) {
 		n.mu.Unlock()
 		return index, nil
 	}
@@ -82,12 +82,7 @@ func (n *Node) resolveReads() {
 		return
 	}
 	n.reads = slices.DeleteFunc(n.reads, func(r *readRequest) bool {
-		acks := 1
-		for _, p := range n.peers {
-			if n.ackedSeq[p] >= r.seq {
-				acks++
-			}
-		}
+		acks := n.voterCount(true, func(p string) bool { return n.ackedSeq[p] >= r.seq })
 		if acks < n.quorum() {
 			return false
 		}

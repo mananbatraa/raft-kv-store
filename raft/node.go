@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand"
 	"slices"
 	"sync"
@@ -16,10 +17,15 @@ import (
 
 // Config configures a Node. Zero durations take the defaults below.
 type Config struct {
-	// ID is this node's unique ID; it must appear in Peers.
+	// ID is this node's unique ID; it must appear in Peers unless Join is set.
 	ID string
-	// Peers lists every voting member of the cluster, including ID.
+	// Peers lists every voting member of the initial cluster, including ID.
+	// It is only used when Storage holds no configuration yet; afterwards the
+	// configuration comes from the log (see AddMember and RemoveMember).
 	Peers []string
+	// Join starts a node with no configuration: it never campaigns and waits
+	// for a leader to add it with AddMember. Peers is ignored.
+	Join bool
 
 	Transport Transport
 	Storage   Storage
@@ -36,6 +42,9 @@ type Config struct {
 	RPCTimeout time.Duration
 	// MaxEntriesPerAppend caps the entries in one AppendEntries RPC.
 	MaxEntriesPerAppend int
+	// CatchUpRounds bounds the replication rounds AddMember waits for a new
+	// server to catch up before giving up (default 10).
+	CatchUpRounds int
 
 	// DisablePreVote turns off the pre-vote phase (thesis §9.6).
 	DisablePreVote bool
@@ -55,13 +64,14 @@ const (
 	DefaultHeartbeatInterval   = 50 * time.Millisecond
 	DefaultRPCTimeout          = 200 * time.Millisecond
 	DefaultMaxEntriesPerAppend = 512
+	DefaultCatchUpRounds       = 10
 )
 
 func (c *Config) setDefaults() error {
 	if c.ID == "" {
 		return errors.New("raft: config: empty ID")
 	}
-	if !slices.Contains(c.Peers, c.ID) {
+	if !c.Join && !slices.Contains(c.Peers, c.ID) {
 		return fmt.Errorf("raft: config: ID %q not in peers %v", c.ID, c.Peers)
 	}
 	if c.Transport == nil || c.Storage == nil || c.ApplyCh == nil {
@@ -83,6 +93,9 @@ func (c *Config) setDefaults() error {
 	if c.MaxEntriesPerAppend == 0 {
 		c.MaxEntriesPerAppend = DefaultMaxEntriesPerAppend
 	}
+	if c.CatchUpRounds == 0 {
+		c.CatchUpRounds = DefaultCatchUpRounds
+	}
 	if c.Seed == 0 {
 		c.Seed = time.Now().UnixNano()
 	}
@@ -97,7 +110,7 @@ type Node struct {
 	mu      sync.Mutex
 	cfg     Config
 	id      string
-	peers   []string // other members
+	peers   []string // replication targets: other members and learners
 	log     *slog.Logger
 	rng     *rand.Rand
 	applyCh chan<- ApplyMsg
@@ -123,6 +136,17 @@ type Node struct {
 	logGen      uint64
 	persistMu   sync.Mutex
 	persistCh   chan struct{}
+
+	// Configuration. members is the latest configuration in the log
+	// (committed or not), defined by the entry at configIndex (0: from the
+	// snapshot or bootstrap); snapMembers is the configuration as of the
+	// snapshot. learners are servers catching up before being added.
+	members     []Member
+	configIndex uint64
+	snapMembers []Member
+	learners    map[string]Member
+	replicators map[string]context.CancelFunc
+	progress    chan struct{} // closed and replaced on progress; see waitFor
 
 	// Volatile state.
 	role              Role
@@ -155,37 +179,43 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:       cfg,
-		id:        cfg.ID,
-		log:       cfg.Logger.With("node", cfg.ID),
-		rng:       rand.New(rand.NewSource(cfg.Seed)), //nolint:gosec // timing jitter, not security
-		applyCh:   cfg.ApplyCh,
-		ctx:       ctx,
-		cancel:    cancel,
-		entries:   []Entry{{}},
-		triggers:  make(map[string]chan struct{}),
-		persistCh: make(chan struct{}, 1),
+		cfg:         cfg,
+		id:          cfg.ID,
+		log:         cfg.Logger.With("node", cfg.ID),
+		rng:         rand.New(rand.NewSource(cfg.Seed)), //nolint:gosec // timing jitter, not security
+		applyCh:     cfg.ApplyCh,
+		ctx:         ctx,
+		cancel:      cancel,
+		entries:     []Entry{{}},
+		triggers:    make(map[string]chan struct{}),
+		persistCh:   make(chan struct{}, 1),
+		learners:    make(map[string]Member),
+		replicators: make(map[string]context.CancelFunc),
+		progress:    make(chan struct{}),
+		nextIndex:   make(map[string]uint64),
+		matchIndex:  make(map[string]uint64),
+		lastAck:     make(map[string]time.Time),
+		ackedSeq:    make(map[string]uint64),
 	}
-	for _, p := range cfg.Peers {
-		if p != cfg.ID {
-			n.peers = append(n.peers, p)
-			n.triggers[p] = make(chan struct{}, 1)
+	if !cfg.Join {
+		for _, p := range cfg.Peers {
+			n.snapMembers = append(n.snapMembers, Member{ID: p})
 		}
 	}
 	n.applyCond = sync.NewCond(&n.mu)
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if err := n.restore(); err != nil {
 		cancel()
 		return nil, err
 	}
 	n.resetElectionTimer()
 
-	n.wg.Add(3 + len(n.peers))
+	n.wg.Add(3)
 	go n.ticker()
 	go n.applier()
 	go n.persister()
-	for _, p := range n.peers {
-		go n.replicator(p)
-	}
+	n.reloadConfig() // starts a replicator per peer
 	return n, nil
 }
 
@@ -237,7 +267,9 @@ func (n *Node) Status() Status {
 		StableIndex:   n.stableIndex,
 		SnapshotIndex: n.firstIndex(),
 		LogEntries:    len(n.entries) - 1,
-		Peers:         append([]string(nil), n.cfg.Peers...),
+		Peers:         memberIDs(n.members),
+		Members:       slices.Clone(n.members),
+		Learners:      slices.Sorted(maps.Keys(n.learners)),
 	}
 }
 
@@ -275,6 +307,7 @@ func (n *Node) Snapshot(index uint64, data []byte) error {
 	if index > n.commitIndex {
 		return fmt.Errorf("%w: index %d, commit %d", ErrSnapshotOutOfRange, index, n.commitIndex)
 	}
+	n.snapMembers = n.membersAt(index)
 	n.compact(index, n.termAt(index))
 	n.snapshot = data
 	n.persistSnapshot()
@@ -305,11 +338,15 @@ func (n *Node) compact(index, term uint64) {
 	n.logGen++
 }
 
-// truncateFrom drops the entries from index on (a conflicting suffix).
+// truncateFrom drops the entries from index on (a conflicting suffix),
+// reverting a configuration change among them.
 func (n *Node) truncateFrom(index uint64) {
 	n.entries = n.entries[:index-n.firstIndex()]
 	n.stableIndex = min(n.stableIndex, index-1)
 	n.logGen++
+	if n.configIndex >= index {
+		n.reloadConfig()
+	}
 }
 
 func (n *Node) appendLocal(t EntryType, data []byte) Entry {
@@ -326,8 +363,6 @@ func (n *Node) appendLocal(t EntryType, data []byte) Entry {
 	return e
 }
 
-func (n *Node) quorum() int { return (len(n.peers)+1)/2 + 1 }
-
 func (n *Node) resetElectionTimer() {
 	et := n.cfg.ElectionTimeout
 	n.electionDeadline = time.Now().Add(et + time.Duration(n.rng.Int63n(int64(et))))
@@ -336,9 +371,10 @@ func (n *Node) resetElectionTimer() {
 // --- persistence (caller holds mu) ---
 
 type snapshotFileFormat struct {
-	Index uint64
-	Term  uint64
-	Data  []byte
+	Index   uint64
+	Term    uint64
+	Members []Member
+	Data    []byte
 }
 
 func (n *Node) hardState() HardState { return HardState{Term: n.currentTerm, VotedFor: n.votedFor} }
@@ -377,7 +413,7 @@ func (n *Node) flushLog() {
 // log, which makes every entry durable.
 func (n *Node) persistSnapshot() {
 	var buf bytes.Buffer
-	snap := snapshotFileFormat{Index: n.firstIndex(), Term: n.entries[0].Term, Data: n.snapshot}
+	snap := snapshotFileFormat{Index: n.firstIndex(), Term: n.entries[0].Term, Members: n.snapMembers, Data: n.snapshot}
 	if err := gob.NewEncoder(&buf).Encode(snap); err != nil {
 		panic(fmt.Sprintf("raft: encode snapshot: %v", err))
 	}
@@ -441,11 +477,14 @@ func (n *Node) restore() error {
 	if len(snapBytes) > 0 {
 		var sf snapshotFileFormat
 		if err := gob.NewDecoder(bytes.NewReader(snapBytes)).Decode(&sf); err != nil {
-			return fmt.Errorf("%w: decode snapshot: %v", ErrCorrupt, err)
+			return fmt.Errorf("%w: decode snapshot: %w", ErrCorrupt, err)
 		}
 		// The snapshot is written before the log is rewritten, so after a
 		// crash it may be newer than the log's sentinel: drop the entries it
 		// covers and rewrite the log so storage agrees with memory.
+		if sf.Members != nil {
+			n.snapMembers = sf.Members
+		}
 		if sf.Index > n.firstIndex() {
 			n.compact(sf.Index, sf.Term)
 			n.snapshot = sf.Data
@@ -474,6 +513,7 @@ func (n *Node) becomeFollower(term uint64) {
 	if n.role == Leader {
 		n.log.Debug("stepping down", "term", n.currentTerm)
 		n.failReads(&NotLeaderError{})
+		n.notifyProgress()
 	}
 	n.role = Follower
 }
@@ -489,6 +529,10 @@ func (n *Node) becomeLeader() {
 	n.matchIndex = make(map[string]uint64, len(n.peers))
 	n.lastAck = make(map[string]time.Time, len(n.peers))
 	n.ackedSeq = make(map[string]uint64, len(n.peers))
+	if len(n.learners) > 0 {
+		clear(n.learners) // a previous term's catch-up is abandoned
+		n.updatePeers()
+	}
 	for _, p := range n.peers {
 		n.nextIndex[p] = n.lastIndex() + 1
 		n.matchIndex[p] = 0
@@ -501,11 +545,22 @@ func (n *Node) becomeLeader() {
 
 // advanceCommit moves the leader's commit index to the highest index stored
 // on a quorum, provided that entry is from the current term (§5.4.2).
+//
+// Only voters in the current configuration count, and this node only for
+// entries that are durable. A leader that removed itself steps down once
+// that change commits.
 func (n *Node) advanceCommit() {
-	matches := make([]uint64, 0, len(n.peers)+1)
-	matches = append(matches, n.stableIndex) // only durable entries count
-	for _, p := range n.peers {
-		matches = append(matches, n.matchIndex[p])
+	defer n.notifyProgress()
+	if len(n.members) == 0 {
+		return
+	}
+	matches := make([]uint64, 0, len(n.members))
+	for _, m := range n.members {
+		if m.ID == n.id {
+			matches = append(matches, n.stableIndex)
+		} else {
+			matches = append(matches, n.matchIndex[m.ID])
+		}
 	}
 	slices.Sort(matches)
 	slices.Reverse(matches)
@@ -513,6 +568,11 @@ func (n *Node) advanceCommit() {
 	if candidate > n.commitIndex && candidate >= n.firstIndex() && n.termAt(candidate) == n.currentTerm {
 		n.commitIndex = candidate
 		n.applyCond.Broadcast()
+	}
+	if n.role == Leader && !n.isVoter(n.id) && n.commitIndex >= n.configIndex {
+		n.log.Info("removed from the configuration; stepping down", "term", n.currentTerm)
+		n.becomeFollower(n.currentTerm)
+		n.leaderID = ""
 	}
 }
 
@@ -562,6 +622,11 @@ func (n *Node) tick(now time.Time) {
 		return
 	}
 	if !now.Before(n.electionDeadline) {
+		if !n.isVoter(n.id) {
+			// Joining, or removed: never start elections.
+			n.resetElectionTimer()
+			return
+		}
 		if n.cfg.DisablePreVote {
 			n.campaign()
 		} else {
@@ -571,12 +636,7 @@ func (n *Node) tick(now time.Time) {
 }
 
 func (n *Node) hasRecentQuorum(now time.Time) bool {
-	count := 1
-	for _, p := range n.peers {
-		if now.Sub(n.lastAck[p]) <= n.cfg.ElectionTimeout {
-			count++
-		}
-	}
+	count := n.voterCount(true, func(p string) bool { return now.Sub(n.lastAck[p]) <= n.cfg.ElectionTimeout })
 	return count >= n.quorum()
 }
 

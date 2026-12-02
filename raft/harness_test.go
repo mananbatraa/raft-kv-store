@@ -50,6 +50,7 @@ type cluster struct {
 	stopApply map[string]chan struct{}
 	applyDone map[string]chan struct{}
 	connected map[string]bool
+	joiners   map[string]bool
 	logs      map[string]map[uint64]string // node -> index -> command
 	applied   map[string]uint64
 	applyErr  string
@@ -76,6 +77,7 @@ func newCluster(t *testing.T, n int, reliable bool, opts ...clusterOption) *clus
 		stopApply: make(map[string]chan struct{}),
 		applyDone: make(map[string]chan struct{}),
 		connected: make(map[string]bool),
+		joiners:   make(map[string]bool),
 		logs:      make(map[string]map[uint64]string),
 		applied:   make(map[string]uint64),
 	}
@@ -117,11 +119,12 @@ func (c *cluster) start(id string) {
 	c.stores[id] = store
 	c.logs[id] = make(map[uint64]string)
 	c.applied[id] = 0
+	join := c.joiners[id]
 	c.mu.Unlock()
 
 	applyCh := make(chan raft.ApplyMsg)
 	cfg := raft.Config{
-		ID: id, Peers: c.ids,
+		ID: id, Peers: c.ids, Join: join,
 		Transport: c.net.Transport(id), Storage: store, ApplyCh: applyCh,
 		ElectionTimeout: testElectionTimeout, HeartbeatInterval: testHeartbeat,
 		RPCTimeout: testRPCTimeout, Seed: c.rng.Int63(),
@@ -142,6 +145,16 @@ func (c *cluster) start(id string) {
 	c.mu.Unlock()
 	go c.applier(id, node, applyCh, stop, done)
 	c.net.Register(id, node)
+}
+
+// join starts a new server id with no configuration, ready to be added
+// with AddMember.
+func (c *cluster) join(id string) {
+	c.mu.Lock()
+	c.ids = append(c.ids, id)
+	c.joiners[id] = true
+	c.mu.Unlock()
+	c.start(id)
 }
 
 // crash disconnects and stops node id. Its storage survives, as on disk.

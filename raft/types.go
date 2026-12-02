@@ -54,6 +54,8 @@ const (
 	// EntryNoop is appended by every new leader so that it can commit entries
 	// from earlier terms and serve ReadIndex reads (Raft thesis §6.4).
 	EntryNoop
+	// EntryConfig carries a cluster configuration (JSON list of Members).
+	EntryConfig
 )
 
 // Entry is a single log entry.
@@ -71,8 +73,8 @@ type ApplyMsg struct {
 	IsSnapshot bool
 
 	// Committed log entry (IsSnapshot == false). Type is EntryNoop for
-	// leader no-ops; services should advance their applied index for them but
-	// otherwise ignore them.
+	// leader no-ops and EntryConfig for membership changes; services should
+	// advance their applied index for them but otherwise ignore them.
 	Index uint64
 	Term  uint64
 	Type  EntryType
@@ -98,6 +100,8 @@ type Status struct {
 	SnapshotIndex uint64   `json:"snapshot_index"`
 	LogEntries    int      `json:"log_entries"`
 	Peers         []string `json:"peers"`
+	Members       []Member `json:"members"`
+	Learners      []string `json:"learners,omitempty"`
 }
 
 // Errors returned by Node methods.
@@ -170,7 +174,9 @@ type InstallSnapshotArgs struct {
 	LeaderID          string
 	LastIncludedIndex uint64
 	LastIncludedTerm  uint64
-	Data              []byte
+	// Members is the configuration as of LastIncludedIndex.
+	Members []Member
+	Data    []byte
 }
 
 // InstallSnapshotReply is the InstallSnapshot RPC response.
