@@ -374,6 +374,7 @@ func (n *Node) updatePeers() {
 		delete(n.matchIndex, id)
 		delete(n.lastAck, id)
 		delete(n.ackedSeq, id)
+		delete(n.snapSend, id)
 	}
 	n.peers = n.peers[:0]
 	for id := range n.replicators {

@@ -117,42 +117,6 @@ func (n *Node) sendAppend(peer string, term, seq uint64) bool {
 	return true
 }
 
-// sendSnapshot is called with mu held and returns with it released.
-func (n *Node) sendSnapshot(peer string, term, seq uint64) bool {
-	args := &InstallSnapshotArgs{
-		Term: term, LeaderID: n.id,
-		LastIncludedIndex: n.firstIndex(), LastIncludedTerm: n.entries[0].Term,
-		Members: n.snapMembers, Data: n.snapshot,
-	}
-	n.mu.Unlock()
-
-	// Snapshots can be large; give them more time than a heartbeat.
-	ctx, cancel := context.WithTimeout(n.ctx, 5*n.cfg.RPCTimeout)
-	reply, err := n.cfg.Transport.InstallSnapshot(ctx, peer, args)
-	cancel()
-	if err != nil {
-		return false
-	}
-
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if !n.handleReplyTerm(reply.Term, term) || !n.isTarget(peer) {
-		return false
-	}
-	n.ack(peer, seq)
-	if args.LastIncludedIndex > n.matchIndex[peer] {
-		n.matchIndex[peer] = args.LastIncludedIndex
-	}
-	if n.nextIndex[peer] < n.matchIndex[peer]+1 {
-		n.nextIndex[peer] = n.matchIndex[peer] + 1
-	}
-	n.advanceCommit()
-	if peer == n.transferTarget {
-		n.maybeSendTimeoutNow()
-	}
-	return n.nextIndex[peer] <= n.lastIndex()
-}
-
 // handleReplyTerm steps down on a newer term and reports whether the reply
 // is still relevant: we are leader in the term the request was sent in.
 // Caller holds mu.
@@ -252,40 +216,6 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 		}
 	}
 	reply.Success = true
-	return reply
-}
-
-// HandleInstallSnapshot implements Handler.
-func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	reply := &InstallSnapshotReply{Term: n.currentTerm}
-	if n.stopped || args.Term < n.currentTerm {
-		return reply
-	}
-	n.acceptLeader(args.Term, args.LeaderID)
-	reply.Term = n.currentTerm
-
-	if args.LastIncludedIndex <= n.commitIndex {
-		return reply // we already have everything the snapshot covers
-	}
-	n.compact(args.LastIncludedIndex, args.LastIncludedTerm)
-	n.snapshot = args.Data
-	if args.Members != nil {
-		n.snapMembers = args.Members
-	}
-	n.reloadConfig()
-	n.commitIndex = args.LastIncludedIndex
-	n.notifyProgress()
-	n.persistSnapshot()
-	if n.lastApplied < args.LastIncludedIndex {
-		n.pendingSnapshot = &ApplyMsg{
-			IsSnapshot: true, Snapshot: args.Data,
-			SnapshotIndex: args.LastIncludedIndex, SnapshotTerm: args.LastIncludedTerm,
-		}
-		n.applyCond.Broadcast()
-	}
-	n.log.Debug("installed snapshot", "index", args.LastIncludedIndex)
 	return reply
 }
 

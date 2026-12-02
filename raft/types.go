@@ -178,9 +178,11 @@ type AppendEntriesReply struct {
 	ConflictIndex uint64
 }
 
-// InstallSnapshotArgs is the InstallSnapshot RPC request. Snapshots are sent
-// in one piece; they hold the compacted KV state, which is small relative to
-// RPC limits for this project's workloads.
+// InstallSnapshotArgs is the InstallSnapshot RPC request (Raft paper,
+// Figure 13). A snapshot is streamed in chunks of at most
+// Config.SnapshotChunkSize bytes: Data holds the bytes at Offset, and Done
+// marks the last chunk. The follower buffers chunks and installs the
+// snapshot only when the final one arrives.
 type InstallSnapshotArgs struct {
 	Term              uint64
 	LeaderID          string
@@ -188,12 +190,22 @@ type InstallSnapshotArgs struct {
 	LastIncludedTerm  uint64
 	// Members is the configuration as of LastIncludedIndex.
 	Members []Member
+	Offset  uint64
 	Data    []byte
+	Done    bool
 }
 
 // InstallSnapshotReply is the InstallSnapshot RPC response.
 type InstallSnapshotReply struct {
 	Term uint64
+	// NextOffset is the offset the follower expects next for this snapshot.
+	// A leader whose chunk was out of order (a lost reply, a restarted
+	// follower) resumes from here instead of failing the transfer.
+	NextOffset uint64
+	// Installed is set when the follower holds the snapshot's state: it
+	// installed the final chunk, or its commit index already covers
+	// LastIncludedIndex. The leader stops sending chunks.
+	Installed bool
 }
 
 // TimeoutNowArgs is the TimeoutNow RPC request (Raft thesis §3.10): the

@@ -23,7 +23,8 @@ const (
 	PathInstallSnapshot = "/raft/install-snapshot"
 	PathTimeoutNow      = "/raft/timeout-now"
 	contentType         = "application/x-gob"
-	// MaxBodyBytes bounds an RPC body (snapshots are sent whole).
+	// MaxBodyBytes bounds an RPC body. Snapshots arrive in chunks of
+	// raft.Config.SnapshotChunkSize, so this only needs headroom over that.
 	MaxBodyBytes = 256 << 20
 )
 

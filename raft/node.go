@@ -42,6 +42,10 @@ type Config struct {
 	RPCTimeout time.Duration
 	// MaxEntriesPerAppend caps the entries in one AppendEntries RPC.
 	MaxEntriesPerAppend int
+	// SnapshotChunkSize caps the snapshot bytes in one InstallSnapshot RPC
+	// (default 1 MiB). Each chunk gets its own RPC timeout, so a large
+	// snapshot reaches a slow follower without one giant request.
+	SnapshotChunkSize int
 	// CatchUpRounds bounds the replication rounds AddMember waits for a new
 	// server to catch up before giving up (default 10).
 	CatchUpRounds int
@@ -64,6 +68,7 @@ const (
 	DefaultHeartbeatInterval   = 50 * time.Millisecond
 	DefaultRPCTimeout          = 200 * time.Millisecond
 	DefaultMaxEntriesPerAppend = 512
+	DefaultSnapshotChunkSize   = 1 << 20
 	DefaultCatchUpRounds       = 10
 )
 
@@ -92,6 +97,12 @@ func (c *Config) setDefaults() error {
 	}
 	if c.MaxEntriesPerAppend == 0 {
 		c.MaxEntriesPerAppend = DefaultMaxEntriesPerAppend
+	}
+	if c.SnapshotChunkSize < 0 {
+		return fmt.Errorf("raft: config: negative SnapshotChunkSize %d", c.SnapshotChunkSize)
+	}
+	if c.SnapshotChunkSize == 0 {
+		c.SnapshotChunkSize = DefaultSnapshotChunkSize
 	}
 	if c.CatchUpRounds == 0 {
 		c.CatchUpRounds = DefaultCatchUpRounds
@@ -156,6 +167,7 @@ type Node struct {
 	electionDeadline  time.Time
 	lastLeaderContact time.Time
 	pendingSnapshot   *ApplyMsg
+	incoming          *incomingSnapshot // chunks received so far (follower)
 	applyCond         *sync.Cond
 	stopped           bool
 
@@ -169,6 +181,7 @@ type Node struct {
 	nextHeartbeat time.Time
 	triggers      map[string]chan struct{}
 	reads         []*readRequest
+	snapSend      map[string]snapshotCursor // chunked snapshot transfers
 
 	// Leadership transfer in progress (see transfer.go): proposals are
 	// refused while transferTarget is set.
@@ -546,6 +559,8 @@ func (n *Node) becomeLeader() {
 	n.matchIndex = make(map[string]uint64, len(n.peers))
 	n.lastAck = make(map[string]time.Time, len(n.peers))
 	n.ackedSeq = make(map[string]uint64, len(n.peers))
+	n.snapSend = make(map[string]snapshotCursor, len(n.peers))
+	n.incoming = nil
 	if len(n.learners) > 0 {
 		clear(n.learners) // a previous term's catch-up is abandoned
 		n.updatePeers()
