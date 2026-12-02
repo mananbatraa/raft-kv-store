@@ -133,13 +133,43 @@ tests, chunk-size validation, 2 cluster tests sending real snapshots in
 `TestLinearizableChunkedSnapshots` (5 nodes, partitions + crashes + drops,
 64-byte chunks), config parsing/validation cases.
 
+## Status after run 5 (Dec 2, 4:40 PM MST)
+
+Done:
+- **Grafana dashboard** (`deploy/grafana/`): datasource + dashboard
+  provisioning, `dashboards/raftkv.json` (uid `raftkv-overview`, 24 panels
+  in Cluster / Replication / Client API / Storage rows, `cluster` and
+  `instance` variables, leader-change annotations). Compose `monitoring`
+  profile now also runs `grafana/grafana:12.1.1` on :3000 (anonymous
+  viewer, dashboard as home page).
+- `internal/metrics/queries_test.go`: extracts every PromQL expression from
+  the dashboards and `deploy/prometheus/rules.yml` and checks series names,
+  label matchers and `by`/`on` labels against the registry's real output
+  (histograms expanded to `_bucket/_sum/_count`); a third test makes sure
+  the checker rejects typos.
+- `scripts/monitoring-smoke.sh` (in CI after `smoke.sh`): Prometheus scrapes
+  3 nodes, exactly one leader, rules loaded, Grafana healthy, dashboard
+  provisioned, data through the Grafana datasource proxy. Ran locally: passes.
+- Real run under load with a leadership transfer and a `kill` of the leader,
+  screenshot in `docs/grafana-dashboard.png`, README "Dashboard" section.
+  kvbench during that run: 3,410 ops/s, 511,569 ops, 0 errors.
+- promtool config check and rule tests also ran locally this time
+  (Docker Hub pulls worked).
+
+Tests: 116 tests + 1 fuzz target across 8 packages; golangci-lint 0 issues.
+
+Considered and skipped: a segmented WAL. The snapshot rewrite only copies
+the entries after the snapshot index (the unapplied tail, normally tiny),
+so segments would add complexity for little gain. Spooling snapshot chunks
+to disk is also low value while the installed snapshot itself is held in
+memory.
+
 ## Next steps (priority order)
 
 1. Final polish for the last run of the slot (Dec 2, 10:40 PM): README
    read-through, re-run benchmarks, CI green, docker smoke.
-2. Segmented WAL (avoid rewriting the retained suffix on snapshot).
-3. Spool incoming snapshot chunks to disk instead of memory.
-4. Optional Grafana dashboard JSON for the metrics.
+2. Spool incoming snapshot chunks to disk (only matters with a streaming
+   state machine).
 
 ## Notes for the next session
 
