@@ -106,15 +106,40 @@ with `-race`; golangci-lint 0 issues. New: 6 transfer tests, 2
 linearizability tests with a transfer nemesis (~20 transfers per run),
 HTTP transfer e2e, 5 metrics tests, extra error-mapping cases.
 
+## Status after run 4 (Dec 2, 10:40 AM MST)
+
+Done:
+- **Chunked, resumable InstallSnapshot** (`raft/snapshot.go`, Raft paper
+  Figure 13). `InstallSnapshotArgs` gained `Offset`/`Done`;
+  `InstallSnapshotReply` gained `NextOffset`/`Installed`. The leader keeps a
+  per-peer `snapshotCursor{index, offset}` (`n.snapSend`, reset in
+  `becomeLeader`, dropped when a peer leaves) and sends at most
+  `Config.SnapshotChunkSize` bytes (default 1 MiB) per RPC; a new snapshot
+  restarts the cursor. The follower buffers chunks in `n.incoming`, keyed by
+  leader term + ID + snapshot index + term, absorbs duplicate/overlapping
+  chunks, answers a gap with the offset it needs, answers a chunk of another
+  snapshot at a non-zero offset with 0 (restart), drops a buffer the final
+  chunk contradicts, and installs only on the final chunk
+  (`installSnapshot`). A follower whose commit index already covers the
+  snapshot answers `Installed` at once. Mixed-version clusters are not
+  supported (wire format changed).
+- `KV_SNAPSHOT_CHUNK_SIZE` env var (config + validation + kvnode wiring),
+  README config table, design decision, test section, limitations.
+
+Tests: 113 tests + 1 fuzz target across 8 packages, all passing locally
+with `-race`; golangci-lint 0 issues. New: 6 follower-side chunk protocol
+tests, chunk-size validation, 2 cluster tests sending real snapshots in
+64-byte chunks (reliable + lossy, ~70 chunks per transfer),
+`TestLinearizableChunkedSnapshots` (5 nodes, partitions + crashes + drops,
+64-byte chunks), config parsing/validation cases.
+
 ## Next steps (priority order)
 
-1. Final polish for the last run of the slot (Dec 2, 10:40 PM): re-run
-   benchmarks with metrics enabled, README read-through, CI green.
-2. Chunked InstallSnapshot.
-3. Segmented WAL (avoid rewriting the retained suffix on snapshot).
-4. Optional Grafana dashboard JSON for the metrics (the otel project in
-   this batch covers Grafana provisioning; keep this one Prometheus-only
-   unless time allows).
+1. Final polish for the last run of the slot (Dec 2, 10:40 PM): README
+   read-through, re-run benchmarks, CI green, docker smoke.
+2. Segmented WAL (avoid rewriting the retained suffix on snapshot).
+3. Spool incoming snapshot chunks to disk instead of memory.
+4. Optional Grafana dashboard JSON for the metrics.
 
 ## Notes for the next session
 

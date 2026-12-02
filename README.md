@@ -34,7 +34,7 @@ $ go run ./cmd/kvctl remove-member n1                   # shrink again
 | Leader election | Randomised timeouts, **pre-vote** (a rejoining partitioned node can't depose a healthy leader), **check-quorum** (a leader that loses its majority steps down) |
 | Replication | Per-peer replicator goroutines with batching (up to 512 entries/RPC), **fast backtracking** by conflicting term, commit only of current-term entries (§5.4.2), leader no-op on election |
 | Persistence | Append-only **write-ahead log** (CRC-framed records, torn-tail recovery, corruption detection); **group commit**: concurrent proposals share one fsync, and the leader replicates before its own fsync finishes (thesis §10.2.1); followers fsync before acknowledging |
-| Snapshots | Service-driven snapshots when the WAL exceeds a threshold, log compaction (WAL rewrite), `InstallSnapshot` for lagging followers, crash between snapshot and WAL rewrite reconciled on restart |
+| Snapshots | Service-driven snapshots when the WAL exceeds a threshold, log compaction (WAL rewrite), chunked, resumable `InstallSnapshot` for lagging followers, crash between snapshot and WAL rewrite reconciled on restart |
 | Membership | **Single-server add/remove** (thesis §4.1) through the log; new servers catch up as **non-voting learners** first; a leader can remove itself; uncommitted changes revert when overwritten; admin API + `kvctl add-member/remove-member` |
 | Leadership transfer | **TimeoutNow** (thesis §3.10): the leader stops taking writes, catches the target up and tells it to campaign at once; abandoned after an election timeout. Used by `POST /v1/leader/transfer` / `kvctl transfer-leader`, on `SIGTERM` (graceful shutdown) and when a leader removes itself |
 | Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI |
@@ -105,7 +105,7 @@ no disk write.
 
 | Path | Responsibility |
 |------|----------------|
-| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries, InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
+| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries), `snapshot.go` (chunked InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
 | `kv/` | Replicated state machine (`statemachine.go`) and the server that drives it through Raft (`server.go`) |
 | `simnet/` | In-process fault-injecting network used by the tests |
 | `internal/lincheck/` | Porcupine model and history recorder |
@@ -188,6 +188,7 @@ change or transfer target.
 | `KV_RPC_TIMEOUT` | `200ms` | per-RPC timeout |
 | `KV_REQUEST_TIMEOUT` | `3s` | per-client-request timeout |
 | `KV_MAX_RAFT_STATE` | `8388608` | snapshot when the write-ahead log exceeds this many bytes (0 = never) |
+| `KV_SNAPSHOT_CHUNK_SIZE` | `1048576` | max snapshot bytes per InstallSnapshot RPC when catching up a follower |
 | `KV_READ_MODE` | `index` | default read consistency: `index`, `log` or `stale` |
 | `KV_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
@@ -210,6 +211,15 @@ unreliable churn with crash-restart, pre-vote preventing disruption (and a
 control test showing disruption without it), check-quorum step-down,
 ReadIndex (including an isolated leader that must *not* serve a read), and
 snapshot install under disconnects, crashes and an unreliable network.
+
+**Chunked snapshot tests** (`raft/snapshot_test.go`) drive the follower
+side directly: nothing is installed before the final chunk, duplicate and
+overlapping chunks (lost replies) are absorbed, a gap is answered with the
+offset the follower needs, a chunk of a newer snapshot or from a new leader
+restarts the transfer at 0, and a final chunk that contradicts the buffer is
+dropped instead of installed. Cluster tests send real snapshots in 64-byte
+chunks (~70 chunks per transfer) over reliable and lossy networks and check
+no chunk exceeds the limit.
 
 **Membership tests** (`raft/membership_test.go`) add a server (and check the
 quorum grows: 3 of 4 commit, 2 of 4 do not), add one that must be brought up
@@ -258,6 +268,7 @@ time, and check the history with porcupine:
 | `TestLinearizableMembershipAndPartitions` | membership churn + partitions + unreliable network + snapshots | ~900 |
 | `TestLinearizableLeadershipTransfers` | leadership moved to a random voter every 50–250 ms, ~20 transfers in 4 s | ~26,000 |
 | `TestLinearizableTransfersAndPartitions` | transfers + partitions + unreliable network + snapshots | ~550 |
+| `TestLinearizableChunkedSnapshots` | partitions + crashes + unreliable network, snapshots streamed in 64-byte chunks | ~400 |
 | `TestLinearizableEverything` | drops, partitions, crashes and snapshots at once, 5 nodes, 7 clients | ~1,000 |
 
 Writes whose outcome a client never learns are recorded as "may have taken
@@ -334,6 +345,14 @@ leader's first heartbeat.
 - **Snapshots are taken by the service, installed by Raft.** Raft hands the
   snapshot to the service on the same ordered apply channel as entries, so the
   service never sees a snapshot and entries out of order.
+- **Snapshots stream in resumable chunks.** A lagging follower receives the
+  leader's snapshot in `KV_SNAPSHOT_CHUNK_SIZE` pieces (Raft Figure 13), each
+  with its own RPC timeout, so state size is not bounded by one request or
+  one timeout. Every reply carries the offset the follower expects next, so a
+  lost reply costs one round trip instead of a restart. Partial snapshots
+  are keyed by leader term and ID plus snapshot index and term, and are
+  only installed when the final chunk arrives, so a crash or leader change
+  mid-stream never leaves a half-applied state machine.
 - **Group commit without a separate log thread per request.** Proposals only
   append to memory; one persister goroutine flushes everything new in a
   single WAL record. The leader counts itself towards a quorum only for
@@ -374,8 +393,8 @@ leader's first heartbeat.
 
 ## Limitations and roadmap
 
-- Snapshots are sent in one RPC (fine for this store's data sizes; chunking
-  would be needed for very large state).
+- Chunks of a snapshot are buffered in memory on the follower before
+  install; very large state would want to spool them to disk.
 - The WAL is one file rewritten at each snapshot rather than segments.
 - A crashed (rather than stopped) leader still costs an election timeout;
   leases could shorten that at the price of depending on clock drift.
