@@ -55,6 +55,9 @@ func TestErrorMapping(t *testing.T) {
 		{context.DeadlineExceeded, http.StatusGatewayTimeout},
 		{kv.ErrLeadershipLost, http.StatusServiceUnavailable},
 		{kv.ErrStopped, http.StatusServiceUnavailable},
+		{raft.ErrTransferInProgress, http.StatusServiceUnavailable},
+		{raft.ErrTransferFailed, http.StatusConflict},
+		{raft.ErrInvalidMember, http.StatusBadRequest},
 		{errors.New("boom"), http.StatusInternalServerError},
 	}
 	for _, tc := range cases {

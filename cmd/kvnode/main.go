@@ -104,10 +104,28 @@ func run() error {
 		}
 	case <-ctx.Done():
 		logger.Info("shutting down")
+		handOffLeadership(srv.Node(), 2*cfg.ElectionTimeout, logger)
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return httpSrv.Shutdown(shutdownCtx)
+}
+
+// handOffLeadership moves leadership to another voter before a leader
+// exits, so clients see one round trip of unavailability instead of an
+// election timeout. The HTTP listener is still serving while it runs, which
+// the new leader's first heartbeat needs.
+func handOffLeadership(node *raft.Node, timeout time.Duration, logger *slog.Logger) {
+	if _, isLeader := node.State(); !isLeader {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := node.TransferLeadership(ctx, ""); err != nil {
+		logger.Warn("leadership hand-off before shutdown failed", "err", err)
+		return
+	}
+	logger.Info("handed off leadership before shutdown", "leader", node.LeaderID())
 }
 
 func parseLevel(s string) slog.Level {

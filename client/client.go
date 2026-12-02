@@ -159,6 +159,14 @@ func (c *Client) RemoveMember(ctx context.Context, id string) (*server.MembersRe
 	return c.members(ctx, http.MethodDelete, "/v1/members/"+url.PathEscape(id), nil)
 }
 
+// TransferLeadership moves leadership to target, or to the most up-to-date
+// voter when target is empty, and returns the configuration with the new
+// leader.
+func (c *Client) TransferLeadership(ctx context.Context, target string) (*server.MembersResponse, error) {
+	body, _ := json.Marshal(server.TransferRequest{Target: target})
+	return c.members(ctx, http.MethodPost, "/v1/leader/transfer", body)
+}
+
 func (c *Client) members(ctx context.Context, method, path string, body []byte) (*server.MembersResponse, error) {
 	raw, err := c.doRaw(ctx, method, path, body, nil, false)
 	if err != nil {

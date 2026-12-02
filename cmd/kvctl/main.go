@@ -9,6 +9,7 @@
 //	kvctl members
 //	kvctl add-member <id> <url>   (the server must be running with -join)
 //	kvctl remove-member <id>
+//	kvctl transfer-leader [id]    (default: the most up-to-date voter)
 package main
 
 import (
@@ -125,7 +126,7 @@ func run(args []string) error {
 			}
 			fmt.Printf("%s: %s", ep, st)
 		}
-	case "members", "add-member", "remove-member":
+	case "members", "add-member", "remove-member", "transfer-leader":
 		var resp *server.MembersResponse
 		switch rest[0] {
 		case "members":
@@ -138,6 +139,15 @@ func run(args []string) error {
 			if err == nil {
 				resp, err = c.AddMember(ctx, rest[1], rest[2])
 			}
+		case "transfer-leader":
+			if len(rest) > 2 {
+				return fmt.Errorf("transfer-leader takes at most 1 argument")
+			}
+			target := ""
+			if len(rest) == 2 {
+				target = rest[1]
+			}
+			resp, err = c.TransferLeadership(ctx, target)
 		default:
 			err = need(1)
 			if err == nil {

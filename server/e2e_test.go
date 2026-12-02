@@ -371,3 +371,46 @@ func TestHTTPMembershipChanges(t *testing.T) {
 		t.Fatalf("leader after removal = %q", mr.LeaderID)
 	}
 }
+
+func TestHTTPLeadershipTransfer(t *testing.T) {
+	c := newHTTPCluster(t, 3)
+	cl, err := client.New(c.endpoints(), client.WithBackoff(10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := cl.Put(ctx, "before", "1"); err != nil {
+		t.Fatal(err)
+	}
+	old := c.leader()
+	var target string
+	for _, id := range c.ids {
+		if id != old {
+			target = id
+			break
+		}
+	}
+	resp, err := cl.TransferLeadership(ctx, target)
+	if err != nil {
+		t.Fatalf("transfer: %v", err)
+	}
+	if resp.LeaderID != target {
+		t.Fatalf("leader after transfer = %q, want %q", resp.LeaderID, target)
+	}
+	if v, _, err := cl.Get(ctx, "before", client.Linearizable); err != nil || v != "1" {
+		t.Fatalf("get after transfer = %q, %v", v, err)
+	}
+	if err := cl.Put(ctx, "after", "2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty target: any other voter.
+	if resp, err = cl.TransferLeadership(ctx, ""); err != nil || resp.LeaderID == target || resp.LeaderID == "" {
+		t.Fatalf("transfer to any = %+v, %v", resp, err)
+	}
+	var apiErr *client.APIError
+	if _, err := cl.TransferLeadership(ctx, "nobody"); !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadRequest {
+		t.Fatalf("transfer to non-member: %v", err)
+	}
+}

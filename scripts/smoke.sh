@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end smoke test against the docker-compose cluster: write, read,
-# kill the leader, keep writing, restart it and check it caught up.
+# stop the leader (it hands off leadership), keep writing, restart it and
+# check it caught up; add/remove a member; transfer leadership.
 set -euo pipefail
 
 PORTS=(8081 8082 8083)
@@ -95,4 +96,12 @@ echo "removing n4"
 member_change DELETE /v1/members/n4
 put "${PORTS[$(wait_leader)]}" after-remove ok
 [ "$(get "${PORTS[$(wait_leader)]}" after-remove)" = "ok" ] || { echo "write after removal failed" >&2; exit 1; }
+# Leadership transfer: move leadership to a named follower.
+L=$(wait_leader)
+T=$(( (L + 1) % 3 ))
+echo "transferring leadership ${NODES[$L]} -> ${NODES[$T]}"
+curl -fsS -X POST -H 'Content-Type: application/json' --data "{\"target\":\"${NODES[$T]}\"}" \
+  "localhost:${PORTS[$L]}/v1/leader/transfer" >/dev/null
+[ "$(leader_index)" = "$T" ] || { echo "leadership did not move to ${NODES[$T]}" >&2; exit 1; }
+put "${PORTS[$T]}" after-transfer ok
 echo "smoke test passed"

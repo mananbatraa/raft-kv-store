@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ type Membership interface {
 	Members() []raft.Member
 	AddMember(ctx context.Context, m raft.Member) error
 	RemoveMember(ctx context.Context, id string) error
+	TransferLeadership(ctx context.Context, target string) error
 	LeaderID() string
 }
 
@@ -88,6 +90,7 @@ func New(store Store, raftHandler raft.Handler, opts Options) *API {
 		a.mux.HandleFunc("GET /v1/members", a.handleMembers)
 		a.mux.HandleFunc("POST /v1/members", a.handleAddMember)
 		a.mux.HandleFunc("DELETE /v1/members/{id}", a.handleRemoveMember)
+		a.mux.HandleFunc("POST /v1/leader/transfer", a.handleTransfer)
 	}
 	a.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -277,6 +280,37 @@ func (a *API) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.membersResponse())
 }
 
+// TransferRequest is the (optional) body of POST /v1/leader/transfer. An
+// empty Target picks the most up-to-date voter.
+type TransferRequest struct {
+	Target string `json:"target,omitempty"`
+}
+
+func (a *API) handleTransfer(w http.ResponseWriter, r *http.Request) {
+	var req TransferRequest
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: "body too large"})
+		return
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid JSON body: " + err.Error()})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), a.opts.RequestTimeout)
+	defer cancel()
+	if err := a.opts.Membership.TransferLeadership(ctx, req.Target); err != nil {
+		a.writeError(w, err)
+		return
+	}
+	a.log.Info("leadership transferred", "target", req.Target, "leader", a.opts.Membership.LeaderID())
+	writeJSON(w, http.StatusOK, a.membersResponse())
+}
+
 // addrOf returns the base URL of node id, from the static peer list or the
 // current configuration.
 func (a *API) addrOf(id string) string {
@@ -300,22 +334,27 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 // writeError maps store errors to HTTP statuses:
 //
 //	400 Bad Request          invalid membership change
-//	409 Conflict             another membership change is in progress, or
-//	                         the change was lost to a leader change (retry)
+//	409 Conflict             another membership change is in progress, the
+//	                         change was lost to a leader change, or a
+//	                         leadership transfer did not complete (retry)
 //	421 Misdirected Request  not the leader (body names the leader if known)
-//	503 Service Unavailable  leadership lost mid-request / shutting down
+//	503 Service Unavailable  leadership lost mid-request, leadership being
+//	                         transferred, or shutting down
 //	504 Gateway Timeout      no answer within the request timeout, or a new
 //	                         member did not catch up
 func (a *API) writeError(w http.ResponseWriter, err error) {
 	var nle *raft.NotLeaderError
 	switch {
+	case errors.Is(err, raft.ErrTransferInProgress):
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: err.Error()})
 	case errors.As(err, &nle):
 		writeJSON(w, http.StatusMisdirectedRequest, ErrorResponse{
 			Error: "not leader", LeaderID: nle.LeaderID, LeaderAddr: a.addrOf(nle.LeaderID),
 		})
 	case errors.Is(err, raft.ErrInvalidMember):
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
-	case errors.Is(err, raft.ErrConfigChangeInProgress), errors.Is(err, raft.ErrConfigChangeLost):
+	case errors.Is(err, raft.ErrConfigChangeInProgress), errors.Is(err, raft.ErrConfigChangeLost),
+		errors.Is(err, raft.ErrTransferFailed):
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error()})
 	case errors.Is(err, raft.ErrCatchUpTimeout):
 		writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Error: err.Error()})

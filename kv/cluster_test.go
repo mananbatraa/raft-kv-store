@@ -481,6 +481,63 @@ func membershipNemesis(changes *atomic.Int64) nemesis {
 	}
 }
 
+// transferNemesis keeps moving leadership to a random other voter.
+func transferNemesis(transfers *atomic.Int64) nemesis {
+	return func(c *kvCluster, stop <-chan struct{}) {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Duration(50+c.randIntn(200)) * time.Millisecond):
+			}
+			for _, id := range c.ids {
+				srv := c.server(id)
+				if srv == nil {
+					continue
+				}
+				if _, ok := srv.Node().State(); !ok {
+					continue
+				}
+				target := c.ids[c.randIntn(len(c.ids))]
+				if target == id {
+					break
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				if srv.Node().TransferLeadership(ctx, target) == nil {
+					transfers.Add(1)
+				}
+				cancel()
+				break
+			}
+		}
+	}
+}
+
+func TestLinearizableLeadershipTransfers(t *testing.T) {
+	var transfers atomic.Int64
+	runLinearizability(t, linOpts{nodes: 3, clients: 5, reliable: true, duration: 4 * time.Second,
+		nemesis: transferNemesis(&transfers), minOps: 100})
+	t.Logf("%d leadership transfers", transfers.Load())
+	if transfers.Load() < 5 {
+		t.Fatalf("only %d leadership transfers succeeded", transfers.Load())
+	}
+}
+
+// TestLinearizableTransfersAndPartitions mixes transfers with partitions,
+// message loss and snapshots.
+func TestLinearizableTransfersAndPartitions(t *testing.T) {
+	var transfers atomic.Int64
+	transfer := transferNemesis(&transfers)
+	runLinearizability(t, linOpts{nodes: 5, clients: 5, reliable: false, maxRaft: 4000, duration: 5 * time.Second,
+		nemesis: func(c *kvCluster, stop <-chan struct{}) {
+			done := make(chan struct{})
+			go func() { defer close(done); partitionNemesis(c, stop) }()
+			transfer(c, stop)
+			<-done
+		}, minOps: 30})
+	t.Logf("%d leadership transfers", transfers.Load())
+}
+
 func TestLinearizableMembershipChanges(t *testing.T) {
 	var changes atomic.Int64
 	runLinearizability(t, linOpts{nodes: 5, clients: 5, reliable: true, duration: 5 * time.Second,
