@@ -44,9 +44,11 @@ jobs:
         run: docker compose up -d --build
       - name: Smoke test (writes, failover, restart, membership, transfer, metrics)
         run: ./scripts/smoke.sh
+      - name: Monitoring smoke test (Prometheus targets and rules, Grafana dashboard)
+        run: ./scripts/monitoring-smoke.sh
       - name: Logs on failure
         if: failure()
-        run: docker compose --profile join logs
+        run: docker compose --profile join --profile monitoring logs
       - name: Tear down
         if: always()
-        run: docker compose --profile join down -v
+        run: docker compose --profile join --profile monitoring down -v
