@@ -73,6 +73,7 @@ func run() error {
 			ElectionTimeout:   cfg.ElectionTimeout,
 			HeartbeatInterval: cfg.HeartbeatInterval,
 			RPCTimeout:        cfg.RPCTimeout,
+			SnapshotChunkSize: cfg.SnapshotChunkSize,
 			Logger:            logger,
 		},
 		MaxRaftState: cfg.MaxRaftState,

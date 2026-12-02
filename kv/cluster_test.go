@@ -40,13 +40,14 @@ type kvCluster struct {
 	net     *simnet.Network
 	ids     []string
 	maxRaft int
+	chunk   int // raft.Config.SnapshotChunkSize (0 = default)
 
 	mu      sync.Mutex
 	servers map[string]*kv.Server
 	stores  map[string]*raft.MemoryStorage
 }
 
-func newKVCluster(t testing.TB, n int, reliable bool, maxRaft int) *kvCluster {
+func newKVCluster(t testing.TB, n int, reliable bool, maxRaft int, opts ...func(*kvCluster)) *kvCluster {
 	t.Helper()
 	seed := testSeed(t)
 	c := &kvCluster{
@@ -56,6 +57,9 @@ func newKVCluster(t testing.TB, n int, reliable bool, maxRaft int) *kvCluster {
 		maxRaft: maxRaft,
 		servers: make(map[string]*kv.Server),
 		stores:  make(map[string]*raft.MemoryStorage),
+	}
+	for _, o := range opts {
+		o(c)
 	}
 	c.net.SetReliable(reliable)
 	for i := 0; i < n; i++ {
@@ -97,6 +101,7 @@ func (c *kvCluster) start(id string) {
 			ID: id, Peers: c.ids, Transport: c.net.Transport(id), Storage: store,
 			ElectionTimeout: 150 * time.Millisecond, HeartbeatInterval: 30 * time.Millisecond,
 			RPCTimeout: 100 * time.Millisecond, Seed: int64(c.randIntn(1 << 30)),
+			SnapshotChunkSize: c.chunk,
 		},
 		MaxRaftState: c.maxRaft,
 	})
@@ -290,6 +295,7 @@ type linOpts struct {
 	clients  int
 	reliable bool
 	maxRaft  int
+	chunk    int
 	duration time.Duration
 	nemesis  nemesis
 	minOps   int
@@ -297,7 +303,7 @@ type linOpts struct {
 
 func runLinearizability(t *testing.T, o linOpts) *kvCluster {
 	t.Helper()
-	c := newKVCluster(t, o.nodes, o.reliable, o.maxRaft)
+	c := newKVCluster(t, o.nodes, o.reliable, o.maxRaft, func(c *kvCluster) { c.chunk = o.chunk })
 	rec := lincheck.NewRecorder()
 	keys := []string{"k0", "k1", "k2"}
 	stop := make(chan struct{})
@@ -607,4 +613,12 @@ func TestLinearizableSnapshots(t *testing.T) {
 func TestLinearizableEverything(t *testing.T) {
 	runLinearizability(t, linOpts{nodes: 5, clients: 7, reliable: false, maxRaft: 4000,
 		duration: 6 * time.Second, nemesis: bothNemeses, minOps: 30})
+}
+
+// TestLinearizableChunkedSnapshots streams snapshots in 64-byte chunks
+// (a KV snapshot here spans many chunks) while followers crash, restart and
+// get partitioned, so transfers are interrupted and resumed mid-stream.
+func TestLinearizableChunkedSnapshots(t *testing.T) {
+	runLinearizability(t, linOpts{nodes: 5, clients: 5, reliable: false, maxRaft: 4000, chunk: 64,
+		duration: 5 * time.Second, nemesis: bothNemeses, minOps: 30})
 }

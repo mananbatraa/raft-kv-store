@@ -25,6 +25,7 @@ type Node struct {
 	RPCTimeout        time.Duration
 	RequestTimeout    time.Duration
 	MaxRaftState      int
+	SnapshotChunkSize int
 	ReadMode          kv.ReadMode
 	LogLevel          string
 }
@@ -83,6 +84,7 @@ func FromEnv(getenv Getenv) (Node, error) {
 		RPCTimeout:        200 * time.Millisecond,
 		RequestTimeout:    3 * time.Second,
 		MaxRaftState:      8 << 20,
+		SnapshotChunkSize: 1 << 20,
 		LogLevel:          orDefault(getenv("KV_LOG_LEVEL"), "info"),
 	}
 	var err error
@@ -117,6 +119,11 @@ func FromEnv(getenv Getenv) (Node, error) {
 			return n, fmt.Errorf("KV_MAX_RAFT_STATE: %w", err)
 		}
 	}
+	if v := getenv("KV_SNAPSHOT_CHUNK_SIZE"); v != "" {
+		if n.SnapshotChunkSize, err = strconv.Atoi(v); err != nil {
+			return n, fmt.Errorf("KV_SNAPSHOT_CHUNK_SIZE: %w", err)
+		}
+	}
 	if n.ReadMode, err = kv.ParseReadMode(getenv("KV_READ_MODE")); err != nil {
 		return n, fmt.Errorf("KV_READ_MODE: %w", err)
 	}
@@ -142,6 +149,9 @@ func (n Node) Validate() error {
 	}
 	if n.MaxRaftState < 0 {
 		return fmt.Errorf("max raft state must be >= 0")
+	}
+	if n.SnapshotChunkSize <= 0 {
+		return fmt.Errorf("snapshot chunk size must be > 0")
 	}
 	return nil
 }

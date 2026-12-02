@@ -28,6 +28,7 @@ func TestFromEnvFull(t *testing.T) {
 		"KV_ID": "n2", "KV_PEERS": "n1=h1:8080, n2=http://h2:8080/ ,n3=https://h3",
 		"KV_ELECTION_TIMEOUT": "1s", "KV_HEARTBEAT_INTERVAL": "100ms",
 		"KV_MAX_RAFT_STATE": "1024", "KV_READ_MODE": "log", "KV_JOIN": "true",
+		"KV_SNAPSHOT_CHUNK_SIZE": "4096",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +42,8 @@ func TestFromEnvFull(t *testing.T) {
 	if got := strings.Join(n.PeerIDs(), ","); got != "n1,n2,n3" {
 		t.Fatalf("PeerIDs = %s", got)
 	}
-	if n.ElectionTimeout != time.Second || n.MaxRaftState != 1024 || n.ReadMode != kv.ReadLog || !n.Join {
+	if n.ElectionTimeout != time.Second || n.MaxRaftState != 1024 || n.ReadMode != kv.ReadLog || !n.Join ||
+		n.SnapshotChunkSize != 4096 {
 		t.Fatalf("parsed %+v", n)
 	}
 }
@@ -54,6 +56,7 @@ func TestFromEnvErrors(t *testing.T) {
 		"bad int":      {"KV_MAX_RAFT_STATE": "big"},
 		"bad mode":     {"KV_READ_MODE": "maybe"},
 		"bad join":     {"KV_JOIN": "perhaps"},
+		"bad chunk":    {"KV_SNAPSHOT_CHUNK_SIZE": "1MB"},
 	} {
 		if _, err := FromEnv(env(m)); err == nil {
 			t.Errorf("%s: expected error", name)
@@ -66,7 +69,8 @@ func TestFromEnvErrors(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	base := Node{ID: "a", Peers: map[string]string{"a": "http://a"}, ElectionTimeout: time.Second,
-		HeartbeatInterval: 100 * time.Millisecond, RPCTimeout: time.Second, RequestTimeout: time.Second}
+		HeartbeatInterval: 100 * time.Millisecond, RPCTimeout: time.Second, RequestTimeout: time.Second,
+		SnapshotChunkSize: 1 << 20}
 	if err := base.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +80,7 @@ func TestValidate(t *testing.T) {
 		"heartbeat":       func(n *Node) { n.HeartbeatInterval = 2 * time.Second },
 		"rpc timeout":     func(n *Node) { n.RPCTimeout = 0 },
 		"max raft":        func(n *Node) { n.MaxRaftState = -1 },
+		"chunk size":      func(n *Node) { n.SnapshotChunkSize = 0 },
 	}
 	for name, mut := range cases {
 		n := base
