@@ -177,11 +177,11 @@ are ignored on restart (addresses in `-peers` are still used to reach peers).
 
 | Method & path | Body | Result |
 |---|---|---|
-| `GET /v1/kv/{key}?consistency=index\|log\|stale` | | `200 {"key","value","found":true,"index"}` or `404` |
-| `PUT /v1/kv/{key}` | raw value | `200` |
-| `POST /v1/kv/{key}` | `{"op":"append","value":"..."}` | `200` with the new value |
-| `POST /v1/kv/{key}` | `{"op":"cas","expected":"old","value":"new"}` or `{"op":"cas","expect_absent":true,"value":"new"}` | `200 {"swapped":true\|false, "value": current}` |
-| `DELETE /v1/kv/{key}` | | `200 {"found": existed}` |
+| `GET /v1/kv/{key...}?consistency=index\|log\|stale` | | `200 {"key","value","found":true,"index"}` or `404` |
+| `PUT /v1/kv/{key...}` | raw value | `200` |
+| `POST /v1/kv/{key...}` | `{"op":"append","value":"..."}` | `200` with the new value |
+| `POST /v1/kv/{key...}` | `{"op":"cas","expected":"old","value":"new"}` or `{"op":"cas","expect_absent":true,"value":"new"}` | `200 {"swapped":true\|false, "value": current}` |
+| `DELETE /v1/kv/{key...}` | | `200 {"found": existed}` |
 | `GET /v1/members` | | `{"members":[{"id","addr"}],"leader_id"}` |
 | `POST /v1/members` | `{"id":"n4","addr":"http://n4:8080"}` | `200` once the server has caught up and the change has committed |
 | `DELETE /v1/members/{id}` | | `200` once committed (removing the leader makes it step down and hand off) |
@@ -189,6 +189,11 @@ are ignored on restart (addresses in `-peers` are still used to reach peers).
 | `GET /metrics` | | Prometheus text format |
 | `GET /v1/status` | | node role, term, leader, commit/applied/stable index, snapshot index, WAL size, members |
 | `GET /healthz` | | `200` |
+
+Keys may contain `/` (`/v1/kv/users/42/name` is the key `users/42/name`);
+percent-encode keys that contain `//`, `.`/`..` segments or reserved
+characters, as the Go client and `kvctl` always do, so the router does not
+clean the path. An empty key is a `400`.
 
 Writes accept `X-Client-ID` and `X-Request-Seq` headers; a retried request
 with the same pair is applied at most once and returns the original result.
@@ -430,4 +435,3 @@ leader's first heartbeat.
 - The WAL is one file rewritten at each snapshot rather than segments.
 - A crashed (rather than stopped) leader still costs an election timeout;
   leases could shorten that at the price of depending on clock drift.
-- Keys may not contain `/` in the HTTP API.

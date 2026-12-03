@@ -213,8 +213,8 @@ func TestNodeMetricsEndToEnd(t *testing.T) {
 	requireLines(t, body,
 		"raftkv_raft_is_leader 1",
 		"raftkv_kv_keys 10",
-		`raftkv_http_requests_total{code="200",route="PUT /v1/kv/{key}"} 10`,
-		`raftkv_http_requests_total{code="404",route="GET /v1/kv/{key}"} 1`,
+		`raftkv_http_requests_total{code="200",route="PUT /v1/kv/{key...}"} 10`,
+		`raftkv_http_requests_total{code="404",route="GET /v1/kv/{key...}"} 1`,
 	)
 	for _, prefix := range []string{
 		`raftkv_raft_rpc_duration_seconds_count{outcome="ok",rpc="append_entries"} `,

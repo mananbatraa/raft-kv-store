@@ -91,10 +91,10 @@ func New(store Store, raftHandler raft.Handler, opts Options) *API {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	a := &API{store: store, opts: opts, log: opts.Logger, mux: http.NewServeMux()}
-	a.handle("GET /v1/kv/{key}", a.handleGet)
-	a.handle("PUT /v1/kv/{key}", a.handlePut)
-	a.handle("DELETE /v1/kv/{key}", a.handleDelete)
-	a.handle("POST /v1/kv/{key}", a.handlePost)
+	a.handle("GET /v1/kv/{key...}", a.handleGet)
+	a.handle("PUT /v1/kv/{key...}", a.handlePut)
+	a.handle("DELETE /v1/kv/{key...}", a.handleDelete)
+	a.handle("POST /v1/kv/{key...}", a.handlePost)
 	a.handle("GET /v1/status", a.handleStatus)
 	if opts.Membership != nil {
 		a.handle("GET /v1/members", a.handleMembers)
@@ -159,7 +159,7 @@ type ErrorResponse struct {
 	LeaderAddr string `json:"leader_addr,omitempty"`
 }
 
-// PostRequest is the body of POST /v1/kv/{key}.
+// PostRequest is the body of POST /v1/kv/{key...}.
 type PostRequest struct {
 	Op           string `json:"op"` // "append" or "cas"
 	Value        string `json:"value"`
@@ -180,6 +180,10 @@ func (a *API) handleGet(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), a.opts.RequestTimeout)
 	defer cancel()
 	key := r.PathValue("key")
+	if key == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "empty key"})
+		return
+	}
 	res, err := a.store.Get(ctx, key, mode)
 	if err != nil {
 		a.writeError(w, err)

@@ -42,6 +42,8 @@ echo "leader: ${NODES[$L]}"
 
 for i in $(seq 1 20); do put "$LP" "key$i" "value$i"; done
 [ "$(get "$LP" key7)" = "value7" ] || { echo "read-your-write failed" >&2; exit 1; }
+put "$LP" users/42/name ada
+[ "$(get "$LP" users%2F42%2Fname)" = "ada" ] || { echo "hierarchical key failed" >&2; exit 1; }
 
 # Followers redirect writes with 421 and a leader hint.
 F=$(( (L + 1) % 3 ))

@@ -155,3 +155,39 @@ func TestStatusAndHealth(t *testing.T) {
 		t.Fatalf("healthz: %d", rec.Code)
 	}
 }
+
+// Keys may contain '/', sent raw or percent-encoded (the Go client encodes
+// them), and may contain characters that need escaping.
+func TestKeysWithSlashes(t *testing.T) {
+	cases := []struct{ path, key string }{
+		{"/v1/kv/users/42/name", "users/42/name"},
+		{"/v1/kv/users%2F42%2Fname", "users/42/name"},
+		{"/v1/kv/a%2F%2Fb", "a//b"},
+		{"/v1/kv/%2Fleading", "/leading"},
+		{"/v1/kv/trailing%2F", "trailing/"},
+		{"/v1/kv/sp%20ace%3Fq", "sp ace?q"},
+	}
+	for _, tc := range cases {
+		fs := &fakeStore{res: kv.Result{Value: "v", Found: true}}
+		api := New(fs, nil, Options{})
+		if rec, _ := do(t, api, http.MethodPut, tc.path, "v", nil); rec.Code != 200 {
+			t.Fatalf("PUT %s: status %d", tc.path, rec.Code)
+		}
+		if fs.lastCmd.Key != tc.key {
+			t.Fatalf("PUT %s: key %q, want %q", tc.path, fs.lastCmd.Key, tc.key)
+		}
+		rec, body := do(t, api, http.MethodGet, tc.path, "", nil)
+		if rec.Code != 200 || body["key"] != tc.key {
+			t.Fatalf("GET %s: %d %v, want key %q", tc.path, rec.Code, body, tc.key)
+		}
+	}
+}
+
+func TestEmptyKeyRejected(t *testing.T) {
+	api := New(&fakeStore{}, nil, Options{})
+	for _, m := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		if rec, _ := do(t, api, m, "/v1/kv/", "", nil); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s /v1/kv/: status %d, want 400", m, rec.Code)
+		}
+	}
+}

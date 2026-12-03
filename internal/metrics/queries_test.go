@@ -31,7 +31,7 @@ func exported(t *testing.T) map[string][]string {
 	m := metrics.New()
 	m.SetSource(fakeStats{kv.Stats{Raft: raft.Status{Role: "leader"}}})
 	// Touch every vector so its family shows up in Gather.
-	m.ObserveRequest("GET /v1/kv/{key}", 200, 0)
+	m.ObserveRequest("GET /v1/kv/{key...}", 200, 0)
 	s := m.Storage(raft.NewMemoryStorage())
 	if err := s.Append([]raft.Entry{{Index: 1, Term: 1}}); err != nil {
 		t.Fatal(err)

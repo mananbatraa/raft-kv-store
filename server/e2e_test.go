@@ -189,6 +189,19 @@ func TestHTTPClusterEndToEnd(t *testing.T) {
 		t.Fatalf("get after delete: found=%v err=%v", found, err)
 	}
 
+	// Hierarchical keys round-trip through the client and the API.
+	for _, key := range []string{"users/42/name", "a//b", "/abs", "dir/", "sp ace?#%"} {
+		if err := cl.Put(ctx, key, "val:"+key); err != nil {
+			t.Fatalf("put %q: %v", key, err)
+		}
+		if v, found, err := cl.Get(ctx, key, client.Linearizable); err != nil || !found || v != "val:"+key {
+			t.Fatalf("get %q = %q %v %v", key, v, found, err)
+		}
+		if existed, err := cl.Delete(ctx, key); err != nil || !existed {
+			t.Fatalf("delete %q = %v %v", key, existed, err)
+		}
+	}
+
 	// Write enough to force snapshots to disk, then fail over the leader.
 	for i := 0; i < 100; i++ {
 		if err := cl.Put(ctx, fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i)); err != nil {
