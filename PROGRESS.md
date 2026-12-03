@@ -164,12 +164,33 @@ so segments would add complexity for little gain. Spooling snapshot chunks
 to disk is also low value while the installed snapshot itself is held in
 memory.
 
-## Next steps (priority order)
+## Status after run 6 (Dec 2, 10:40 PM MST): final run of the slot
 
-1. Final polish for the last run of the slot (Dec 2, 10:40 PM): README
-   read-through, re-run benchmarks, CI green, docker smoke.
-2. Spool incoming snapshot chunks to disk (only matters with a streaming
+Done:
+- Final polish. The HTTP API now accepts keys containing `/`: routes use
+  the `{key...}` wildcard, so `/v1/kv/users/42/name` is the key
+  `users/42/name`, and percent-encoded keys (what the Go client and `kvctl`
+  send) still work, including `a//b` and leading/trailing slashes. Empty
+  keys are a 400 on reads too. The HTTP metrics `route` label is now
+  `GET /v1/kv/{key...}` etc. (no dashboard or alert depends on its value).
+  This removed the last item in the README's limitations that was an API
+  wart rather than a design trade-off.
+- Smoke test also writes a hierarchical key; `scripts/smoke.sh` ran locally
+  against real containers: passes. README read through and updated.
+
+Tests: 118 tests + 1 fuzz target across 8 packages, all passing locally
+with `-race`; go vet and golangci-lint 0 issues. New: `TestKeysWithSlashes`,
+`TestEmptyKeyRejected`, hierarchical keys in `TestHTTPClusterEndToEnd`.
+
+**Slot finished (Dec 1-2). ALL TESTS PASSING.** The schedule moves on to
+event-order-pipeline; no more runs work on this repo.
+
+## Possible future work
+
+1. Spool incoming snapshot chunks to disk (only matters with a streaming
    state machine).
+2. Leader leases as an opt-in read mode (faster reads, depends on bounded
+   clock drift).
 
 ## Notes for the next session
 
