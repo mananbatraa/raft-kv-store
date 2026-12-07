@@ -86,6 +86,10 @@ func TestGetModesAndNotFound(t *testing.T) {
 	if fs.mode != kv.ReadStale {
 		t.Fatalf("consistency param ignored: %v", fs.mode)
 	}
+	do(t, api, http.MethodGet, "/v1/kv/k?consistency=lease", "", nil)
+	if fs.mode != kv.ReadLease {
+		t.Fatalf("lease consistency ignored: %v", fs.mode)
+	}
 	if rec, _ := do(t, api, http.MethodGet, "/v1/kv/k?consistency=psychic", "", nil); rec.Code != 400 {
 		t.Fatalf("bad consistency: %d", rec.Code)
 	}

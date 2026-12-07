@@ -79,3 +79,4 @@ func benchmarkGet(b *testing.B, mode kv.ReadMode) {
 func BenchmarkGetReadIndex(b *testing.B) { benchmarkGet(b, kv.ReadIndex) }
 func BenchmarkGetReadLog(b *testing.B)   { benchmarkGet(b, kv.ReadLog) }
 func BenchmarkGetStale(b *testing.B)     { benchmarkGet(b, kv.ReadStale) }
+func BenchmarkGetLease(b *testing.B)     { benchmarkGet(b, kv.ReadLease) }

@@ -124,7 +124,7 @@ func TestCommandCodec(t *testing.T) {
 }
 
 func TestParseReadMode(t *testing.T) {
-	for in, want := range map[string]ReadMode{"": ReadIndex, "index": ReadIndex, "log": ReadLog, "stale": ReadStale} {
+	for in, want := range map[string]ReadMode{"": ReadIndex, "index": ReadIndex, "lease": ReadLease, "log": ReadLog, "stale": ReadStale} {
 		got, err := ParseReadMode(in)
 		if err != nil || got != want {
 			t.Fatalf("ParseReadMode(%q) = %v, %v", in, got, err)

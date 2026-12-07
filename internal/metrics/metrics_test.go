@@ -53,6 +53,7 @@ func TestStateCollector(t *testing.T) {
 			Role: "leader", Term: 7, CommitIndex: 120, LastLogIndex: 125, StableIndex: 124,
 			SnapshotIndex: 100, LogEntries: 25, Members: make([]raft.Member, 3),
 			Learners: []string{"n4"}, Campaigns: 2, ElectionsWon: 1,
+			LeaseReads: 40, LeaseFallbacks: 2,
 		},
 		Applied: 117, Keys: 9, StateSize: 4096, Snapshots: 3,
 	}})
@@ -73,6 +74,8 @@ func TestStateCollector(t *testing.T) {
 		`raftkv_raft_role{role="follower"} 0`,
 		"raftkv_raft_campaigns_total 2",
 		"raftkv_raft_elections_won_total 1",
+		"raftkv_raft_lease_reads_total 40",
+		"raftkv_raft_lease_read_fallbacks_total 2",
 		"raftkv_kv_keys 9",
 		"raftkv_kv_raft_state_bytes 4096",
 		"raftkv_kv_snapshots_total 3",

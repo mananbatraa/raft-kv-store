@@ -29,6 +29,7 @@ type Consistency string
 // Read consistency levels.
 const (
 	Linearizable Consistency = "index" // ReadIndex on the leader (default)
+	Lease        Consistency = "lease" // leader lease: no quorum round trip while it holds
 	LogRead      Consistency = "log"   // read through the Raft log
 	Stale        Consistency = "stale" // any node's local state
 )

@@ -225,7 +225,7 @@ func TestKVBasicOperations(t *testing.T) {
 	if r := ck.get(t, "a"); r.Found {
 		t.Fatalf("deleted key still found: %+v", r)
 	}
-	for _, mode := range []kv.ReadMode{kv.ReadLog, kv.ReadIndex} {
+	for _, mode := range []kv.ReadMode{kv.ReadLog, kv.ReadIndex, kv.ReadLease} {
 		ck.readMode = mode
 		ck.put(t, "m", fmt.Sprint(mode))
 		if r := ck.get(t, "m"); r.Value != fmt.Sprint(mode) {
@@ -299,6 +299,8 @@ type linOpts struct {
 	duration time.Duration
 	nemesis  nemesis
 	minOps   int
+	// lease serves most reads with ReadLease instead of ReadIndex.
+	lease bool
 }
 
 func runLinearizability(t *testing.T, o linOpts) *kvCluster {
@@ -327,9 +329,12 @@ func runLinearizability(t *testing.T, o linOpts) *kvCluster {
 				switch r := rng.Intn(100); {
 				case r < 45:
 					in, cmd = lincheck.Input{Op: lincheck.Get, Key: key}, kv.Command{Kind: kv.OpGet, Key: key}
-					if rng.Intn(4) == 0 {
+					switch r := rng.Intn(4); {
+					case r == 0:
 						ck.readMode = kv.ReadLog
-					} else {
+					case o.lease:
+						ck.readMode = kv.ReadLease
+					default:
 						ck.readMode = kv.ReadIndex
 					}
 				case r < 80:
@@ -621,4 +626,43 @@ func TestLinearizableEverything(t *testing.T) {
 func TestLinearizableChunkedSnapshots(t *testing.T) {
 	runLinearizability(t, linOpts{nodes: 5, clients: 5, reliable: false, maxRaft: 4000, chunk: 64,
 		duration: 5 * time.Second, nemesis: bothNemeses, minOps: 30})
+}
+
+// leaseReads sums the reads the leaders served from their lease.
+func (c *kvCluster) leaseReads() uint64 {
+	var total uint64
+	for _, id := range c.ids {
+		if srv := c.server(id); srv != nil {
+			total += srv.Stats().Raft.LeaseReads
+		}
+	}
+	return total
+}
+
+// TestLinearizableLeaseReads checks lease reads under partitions, crashes
+// (restarted voters must not elect a new leader inside an old lease),
+// message loss and snapshots.
+func TestLinearizableLeaseReads(t *testing.T) {
+	c := runLinearizability(t, linOpts{nodes: 5, clients: 7, reliable: false, maxRaft: 4000,
+		duration: 6 * time.Second, nemesis: bothNemeses, minOps: 30, lease: true})
+	t.Logf("%d reads served from a lease (survivors only)", c.leaseReads())
+}
+
+// TestLinearizableLeaseReadsWithTransfers: a leader that hands over
+// leadership must stop serving lease reads, because the target's election
+// does not wait for the voters' stickiness.
+func TestLinearizableLeaseReadsWithTransfers(t *testing.T) {
+	var transfers atomic.Int64
+	transfer := transferNemesis(&transfers)
+	c := runLinearizability(t, linOpts{nodes: 5, clients: 5, reliable: true, duration: 5 * time.Second,
+		nemesis: func(c *kvCluster, stop <-chan struct{}) {
+			done := make(chan struct{})
+			go func() { defer close(done); partitionNemesis(c, stop) }()
+			transfer(c, stop)
+			<-done
+		}, minOps: 50, lease: true})
+	t.Logf("%d leadership transfers, %d reads served from a lease", transfers.Load(), c.leaseReads())
+	if c.leaseReads() == 0 {
+		t.Fatal("no read was served from a lease")
+	}
 }

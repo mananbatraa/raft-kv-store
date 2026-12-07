@@ -24,19 +24,25 @@ const (
 	// ReadStale serves from local state on any node. Fast but may return
 	// stale data; it never returns uncommitted data.
 	ReadStale
+	// ReadLease is linearizable under a clock assumption: while the leader
+	// holds a lease it serves reads with no quorum round trip, otherwise it
+	// falls back to ReadIndex. See raft.Node.LeaseRead.
+	ReadLease
 )
 
-// ParseReadMode converts "index", "log" or "stale" to a ReadMode.
+// ParseReadMode converts "index", "lease", "log" or "stale" to a ReadMode.
 func ParseReadMode(s string) (ReadMode, error) {
 	switch s {
 	case "", "index", "linearizable":
 		return ReadIndex, nil
+	case "lease":
+		return ReadLease, nil
 	case "log":
 		return ReadLog, nil
 	case "stale", "local":
 		return ReadStale, nil
 	}
-	return 0, fmt.Errorf("unknown read mode %q (want index, log or stale)", s)
+	return 0, fmt.Errorf("unknown read mode %q (want index, lease, log or stale)", s)
 }
 
 // Errors returned by Server.
@@ -181,7 +187,11 @@ func (s *Server) Get(ctx context.Context, key string, mode ReadMode) (Result, er
 		v, ok := s.sm.Get(key)
 		return Result{Value: v, Found: ok, Index: s.applied}, nil
 	}
-	index, err := s.node.ReadIndex(ctx)
+	readIndex := s.node.ReadIndex
+	if mode == ReadLease {
+		readIndex = s.node.LeaseRead
+	}
+	index, err := readIndex(ctx)
 	if err != nil {
 		return Result{}, err
 	}

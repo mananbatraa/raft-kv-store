@@ -38,7 +38,7 @@ func run() error {
 	reads := flag.Float64("reads", 0.5, "fraction of operations that are reads")
 	keys := flag.Int("keys", 1000, "key space size")
 	valueSize := flag.Int("value-size", 100, "bytes per value")
-	consistency := flag.String("consistency", "index", "read consistency: index, log or stale")
+	consistency := flag.String("consistency", "index", "read consistency: index, lease, log or stale")
 	flag.Parse()
 
 	eps := strings.Split(*endpoints, ",")

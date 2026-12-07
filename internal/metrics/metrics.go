@@ -230,6 +230,8 @@ var (
 		"1 for the role this node currently has.", []string{"role"}, nil)
 	descCampaigns = desc("raft", "campaigns_total", "Elections this node started since it booted.")
 	descWon       = desc("raft", "elections_won_total", "Elections this node won since it booted.")
+	descLeaseRead = desc("raft", "lease_reads_total", "Lease reads served from the leader lease without a quorum round trip.")
+	descLeaseFall = desc("raft", "lease_read_fallbacks_total", "Lease reads that fell back to ReadIndex (no valid lease).")
 	descKeys      = desc("kv", "keys", "Keys in the state machine.")
 	descStateSize = desc("kv", "raft_state_bytes", "Size of the persisted Raft log and hard state.")
 	descSnapshots = desc("kv", "snapshots_total", "Snapshots taken by this node since it booted.")
@@ -243,7 +245,7 @@ func desc(subsystem, name, help string) *prometheus.Desc {
 func (c *stateCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{descTerm, descCommit, descApplied, descApplyLag, descLastLog,
 		descStable, descSnapIndex, descLogLen, descMembers, descLearners, descIsLeader, descRole,
-		descCampaigns, descWon, descKeys, descStateSize, descSnapshots} {
+		descCampaigns, descWon, descLeaseRead, descLeaseFall, descKeys, descStateSize, descSnapshots} {
 		ch <- d
 	}
 }
@@ -285,6 +287,8 @@ func (c *stateCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	counter(descCampaigns, float64(r.Campaigns))
 	counter(descWon, float64(r.ElectionsWon))
+	counter(descLeaseRead, float64(r.LeaseReads))
+	counter(descLeaseFall, float64(r.LeaseFallbacks))
 	gauge(descKeys, float64(st.Keys))
 	gauge(descStateSize, float64(st.StateSize))
 	counter(descSnapshots, float64(st.Snapshots))
