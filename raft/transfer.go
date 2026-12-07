@@ -123,6 +123,9 @@ func (n *Node) maybeSendTimeoutNow() {
 
 // sendTimeoutNow asynchronously tells peer to campaign now. Caller holds mu.
 func (n *Node) sendTimeoutNow(peer string) {
+	// The target's election skips the voters' leader stickiness, so the
+	// lease no longer guarantees that nobody else can win this term.
+	n.leaseRevokedTerm = n.currentTerm
 	args := &TimeoutNowArgs{Term: n.currentTerm, LeaderID: n.id}
 	n.log.Debug("sending TimeoutNow", "peer", peer, "term", args.Term)
 	n.wg.Add(1)
@@ -178,7 +181,7 @@ func (n *Node) HandleTimeoutNow(args *TimeoutNowArgs) *TimeoutNowReply {
 	}
 	n.acceptLeader(args.Term, args.LeaderID)
 	n.log.Info("received TimeoutNow; campaigning", "from", args.LeaderID, "term", n.currentTerm)
-	n.campaign()
+	n.startElection(true)
 	reply.Term = n.currentTerm
 	return reply
 }

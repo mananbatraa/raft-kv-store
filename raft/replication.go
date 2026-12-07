@@ -64,6 +64,7 @@ func (n *Node) sendAppend(peer string, term, seq uint64) bool {
 	}
 	n.mu.Unlock()
 
+	sent := time.Now()
 	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	reply, err := n.cfg.Transport.AppendEntries(ctx, peer, args)
 	cancel()
@@ -76,7 +77,7 @@ func (n *Node) sendAppend(peer string, term, seq uint64) bool {
 	if !n.handleReplyTerm(reply.Term, term) || !n.isTarget(peer) {
 		return false
 	}
-	n.ack(peer, seq)
+	n.ack(peer, seq, sent)
 	if reply.Success {
 		match := prev + uint64(len(entries))
 		if match > n.matchIndex[peer] {
@@ -139,10 +140,13 @@ func (n *Node) isTarget(peer string) bool {
 	return ok
 }
 
-// ack records that peer acknowledged us as leader for an RPC sent when the
-// heartbeat sequence was seq. Caller holds mu.
-func (n *Node) ack(peer string, seq uint64) {
+// ack records that peer acknowledged us as leader for an RPC sent at time
+// sent, when the heartbeat sequence was seq. Caller holds mu.
+func (n *Node) ack(peer string, seq uint64, sent time.Time) {
 	n.lastAck[peer] = time.Now()
+	if sent.After(n.ackSent[peer]) {
+		n.ackSent[peer] = sent
+	}
 	if seq > n.ackedSeq[peer] {
 		n.ackedSeq[peer] = seq
 		n.resolveReads()

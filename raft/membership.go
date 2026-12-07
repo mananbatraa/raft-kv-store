@@ -373,6 +373,7 @@ func (n *Node) updatePeers() {
 		delete(n.nextIndex, id)
 		delete(n.matchIndex, id)
 		delete(n.lastAck, id)
+		delete(n.ackSent, id)
 		delete(n.ackedSeq, id)
 		delete(n.snapSend, id)
 	}

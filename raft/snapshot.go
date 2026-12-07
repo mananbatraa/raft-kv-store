@@ -3,6 +3,7 @@ package raft
 import (
 	"bytes"
 	"context"
+	"time"
 )
 
 // Chunked snapshot transfer (Raft paper §7, Figure 13).
@@ -63,6 +64,7 @@ func (n *Node) sendSnapshot(peer string, term, seq uint64) bool {
 	n.mu.Unlock()
 
 	// A chunk is bounded in size, but give it more time than a heartbeat.
+	sent := time.Now()
 	ctx, cancel := context.WithTimeout(n.ctx, 5*n.cfg.RPCTimeout)
 	reply, err := n.cfg.Transport.InstallSnapshot(ctx, peer, args)
 	cancel()
@@ -75,7 +77,7 @@ func (n *Node) sendSnapshot(peer string, term, seq uint64) bool {
 	if !n.handleReplyTerm(reply.Term, term) || !n.isTarget(peer) {
 		return false
 	}
-	n.ack(peer, seq)
+	n.ack(peer, seq, sent)
 	if !reply.Installed {
 		// Resume wherever the follower says it is; a stale or bogus offset
 		// is caught by the bounds check on the next send.

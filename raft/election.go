@@ -31,7 +31,11 @@ func (n *Node) preVote() {
 }
 
 // campaign starts a real election in a new term. Caller holds mu.
-func (n *Node) campaign() {
+func (n *Node) campaign() { n.startElection(false) }
+
+// startElection starts a real election in a new term; transfer marks one
+// started by TimeoutNow. Caller holds mu.
+func (n *Node) startElection(transfer bool) {
 	n.campaigns++
 	n.currentTerm++
 	n.role = Candidate
@@ -48,6 +52,7 @@ func (n *Node) campaign() {
 	args := &RequestVoteArgs{
 		Term: term, CandidateID: n.id,
 		LastLogIndex: n.lastIndex(), LastLogTerm: n.lastTerm(),
+		LeadershipTransfer: transfer,
 	}
 	n.gatherVotes(args, func() bool {
 		return n.role == Candidate && n.currentTerm == term
@@ -116,11 +121,7 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 		// Grant only if a real election could succeed: the candidate's term
 		// would be new, its log is current, and we have not heard from a
 		// live leader within the minimum election timeout.
-		if args.Term <= n.currentTerm {
-			return reply
-		}
-		if n.role == Leader ||
-			(n.leaderID != "" && time.Since(n.lastLeaderContact) < n.cfg.ElectionTimeout) {
+		if args.Term <= n.currentTerm || n.leaderSticky(time.Now()) {
 			return reply
 		}
 		reply.VoteGranted = n.isUpToDate(args.LastLogIndex, args.LastLogTerm)
@@ -128,6 +129,11 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	}
 
 	if args.Term < n.currentTerm {
+		return reply
+	}
+	if !args.LeadershipTransfer && n.leaderSticky(time.Now()) {
+		// Leader stickiness: ignore the request entirely, without adopting
+		// its term, so a live leader is not deposed and its lease holds.
 		return reply
 	}
 	if args.Term > n.currentTerm {
@@ -142,4 +148,18 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 		reply.VoteGranted = true
 	}
 	return reply
+}
+
+// leaderSticky reports whether this node must refuse to help elect a new
+// leader: it is the leader, it heard from one less than a minimum election
+// timeout ago, or it started less than an election timeout ago (it may have
+// acknowledged a leader just before restarting and forgotten it). This is
+// the promise leader leases rest on: a leader whose heartbeat round a
+// quorum acknowledged at time t cannot be replaced before t plus an
+// election timeout, by anyone's clock. Caller holds mu.
+func (n *Node) leaderSticky(now time.Time) bool {
+	et := n.cfg.ElectionTimeout
+	return n.role == Leader ||
+		now.Sub(n.lastLeaderContact) < et ||
+		now.Sub(n.startedAt) < et
 }

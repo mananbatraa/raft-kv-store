@@ -1,7 +1,7 @@
 // Package raft implements the Raft consensus algorithm (Ongaro & Ousterhout,
 // 2014) from scratch: leader election with pre-vote and check-quorum, log
 // replication with fast conflict backtracking, durable state, snapshots with
-// log compaction, and ReadIndex linearizable reads.
+// log compaction, ReadIndex linearizable reads, and leader-lease reads.
 //
 // The package is transport- and storage-agnostic: a Node talks to its peers
 // through a Transport and persists through a Storage. The repository ships an
@@ -106,6 +106,11 @@ type Status struct {
 	// ElectionsWon counts the ones it won. Both reset on restart.
 	Campaigns    uint64 `json:"campaigns"`
 	ElectionsWon uint64 `json:"elections_won"`
+	// LeaseReads counts LeaseRead calls served from the leader lease, with
+	// no network round trip; LeaseFallbacks counts the ones that fell back
+	// to ReadIndex because the lease had expired or was revoked.
+	LeaseReads     uint64 `json:"lease_reads"`
+	LeaseFallbacks uint64 `json:"lease_fallbacks"`
 }
 
 // Errors returned by Node methods.
@@ -150,6 +155,10 @@ type RequestVoteArgs struct {
 	LastLogIndex uint64
 	LastLogTerm  uint64
 	PreVote      bool
+	// LeadershipTransfer marks the election a TimeoutNow started. Voters
+	// grant it even while they still hear from the current leader, which
+	// asked for the election and has already given up its read lease.
+	LeadershipTransfer bool
 }
 
 // RequestVoteReply is the RequestVote RPC response.

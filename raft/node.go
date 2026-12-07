@@ -56,6 +56,13 @@ type Config struct {
 	// heard from a majority for an election timeout.
 	DisableCheckQuorum bool
 
+	// MaxClockDrift bounds the relative clock-rate difference between any
+	// two servers, for leader leases (see LeaseRead). The lease lasts
+	// ElectionTimeout*(1-MaxClockDrift) from the start of the last heartbeat
+	// round a quorum acknowledged. Default 0.1 (10%); must be in (0, 1).
+	// Every server must use the same ElectionTimeout for leases to be safe.
+	MaxClockDrift float64
+
 	// Seed seeds election-timeout randomisation; 0 picks a random seed.
 	Seed int64
 	// Logger receives debug logs; nil discards them.
@@ -70,6 +77,7 @@ const (
 	DefaultMaxEntriesPerAppend = 512
 	DefaultSnapshotChunkSize   = 1 << 20
 	DefaultCatchUpRounds       = 10
+	DefaultMaxClockDrift       = 0.1
 )
 
 func (c *Config) setDefaults() error {
@@ -103,6 +111,12 @@ func (c *Config) setDefaults() error {
 	}
 	if c.SnapshotChunkSize == 0 {
 		c.SnapshotChunkSize = DefaultSnapshotChunkSize
+	}
+	if c.MaxClockDrift == 0 {
+		c.MaxClockDrift = DefaultMaxClockDrift
+	}
+	if c.MaxClockDrift < 0 || c.MaxClockDrift >= 1 {
+		return fmt.Errorf("raft: config: MaxClockDrift %v must be in (0, 1)", c.MaxClockDrift)
 	}
 	if c.CatchUpRounds == 0 {
 		c.CatchUpRounds = DefaultCatchUpRounds
@@ -166,6 +180,7 @@ type Node struct {
 	lastApplied       uint64
 	electionDeadline  time.Time
 	lastLeaderContact time.Time
+	startedAt         time.Time // votes are withheld for an election timeout after start
 	pendingSnapshot   *ApplyMsg
 	incoming          *incomingSnapshot // chunks received so far (follower)
 	applyCond         *sync.Cond
@@ -175,6 +190,7 @@ type Node struct {
 	nextIndex     map[string]uint64
 	matchIndex    map[string]uint64
 	lastAck       map[string]time.Time
+	ackSent       map[string]time.Time // send time of the latest RPC each peer acknowledged
 	ackedSeq      map[string]uint64
 	heartbeatSeq  uint64
 	leaderSince   time.Time
@@ -189,9 +205,16 @@ type Node struct {
 	transferDeadline time.Time
 	transferSent     bool
 
+	// leaseRevokedTerm is the term in which this leader sent TimeoutNow: a
+	// voter may elect the target without waiting out its lease, so the
+	// leader serves no lease reads for the rest of that term.
+	leaseRevokedTerm uint64
+
 	// Counters for Status.
-	campaigns    uint64
-	electionsWon uint64
+	campaigns      uint64
+	electionsWon   uint64
+	leaseReads     uint64
+	leaseFallbacks uint64
 }
 
 // NewNode restores a node from cfg.Storage and starts its background
@@ -218,6 +241,7 @@ func NewNode(cfg Config) (*Node, error) {
 		nextIndex:   make(map[string]uint64),
 		matchIndex:  make(map[string]uint64),
 		lastAck:     make(map[string]time.Time),
+		ackSent:     make(map[string]time.Time),
 		ackedSeq:    make(map[string]uint64),
 	}
 	if !cfg.Join {
@@ -226,6 +250,7 @@ func NewNode(cfg Config) (*Node, error) {
 		}
 	}
 	n.applyCond = sync.NewCond(&n.mu)
+	n.startedAt = time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err := n.restore(); err != nil {
@@ -280,21 +305,23 @@ func (n *Node) Status() Status {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return Status{
-		ID:            n.id,
-		Role:          n.role.String(),
-		Term:          n.currentTerm,
-		Leader:        n.leaderID,
-		CommitIndex:   n.commitIndex,
-		LastApplied:   n.lastApplied,
-		LastLogIndex:  n.lastIndex(),
-		StableIndex:   n.stableIndex,
-		SnapshotIndex: n.firstIndex(),
-		LogEntries:    len(n.entries) - 1,
-		Peers:         memberIDs(n.members),
-		Members:       slices.Clone(n.members),
-		Learners:      slices.Sorted(maps.Keys(n.learners)),
-		Campaigns:     n.campaigns,
-		ElectionsWon:  n.electionsWon,
+		ID:             n.id,
+		Role:           n.role.String(),
+		Term:           n.currentTerm,
+		Leader:         n.leaderID,
+		CommitIndex:    n.commitIndex,
+		LastApplied:    n.lastApplied,
+		LastLogIndex:   n.lastIndex(),
+		StableIndex:    n.stableIndex,
+		SnapshotIndex:  n.firstIndex(),
+		LogEntries:     len(n.entries) - 1,
+		Peers:          memberIDs(n.members),
+		Members:        slices.Clone(n.members),
+		Learners:       slices.Sorted(maps.Keys(n.learners)),
+		Campaigns:      n.campaigns,
+		ElectionsWon:   n.electionsWon,
+		LeaseReads:     n.leaseReads,
+		LeaseFallbacks: n.leaseFallbacks,
 	}
 }
 
@@ -558,6 +585,7 @@ func (n *Node) becomeLeader() {
 	n.nextIndex = make(map[string]uint64, len(n.peers))
 	n.matchIndex = make(map[string]uint64, len(n.peers))
 	n.lastAck = make(map[string]time.Time, len(n.peers))
+	n.ackSent = make(map[string]time.Time, len(n.peers)) // no lease until a quorum acknowledges this term
 	n.ackedSeq = make(map[string]uint64, len(n.peers))
 	n.snapSend = make(map[string]snapshotCursor, len(n.peers))
 	n.incoming = nil
