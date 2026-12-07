@@ -185,12 +185,41 @@ with `-race`; go vet and golangci-lint 0 issues. New: `TestKeysWithSlashes`,
 **Slot finished (Dec 1-2). ALL TESTS PASSING.** The schedule moves on to
 event-order-pipeline; no more runs work on this repo.
 
+## Improvement run (Dec 7 2026, 1:20 PM MST): leader leases
+
+Done:
+- **Leader-lease reads** (`raft/lease.go`, thesis §6.4.1):
+  `Node.LeaseRead(ctx)` answers from the leader's commit index with no RPC
+  while the lease holds, else falls back to `ReadIndex` (which renews it).
+  Lease = send time of the quorum-th newest acknowledged RPC (`ackSent`,
+  this node counts as now) + `ElectionTimeout*(1-MaxClockDrift)`;
+  `Config.MaxClockDrift` default 0.1, validated in (0, 1).
+  `LeaseRemaining()` for tests; `Status.LeaseReads/LeaseFallbacks` and
+  metrics `raftkv_raft_lease_reads_total`,
+  `raftkv_raft_lease_read_fallbacks_total`.
+- **Leader stickiness on real votes** (`leaderSticky` in `election.go`):
+  a node ignores RequestVote (pre and real, without adopting the term)
+  while it is leader, heard from a leader < ElectionTimeout ago, or started
+  < ElectionTimeout ago. `RequestVoteArgs.LeadershipTransfer` (set by the
+  TimeoutNow election) bypasses it; sending TimeoutNow sets
+  `leaseRevokedTerm`, so no lease reads for the rest of that term.
+- kv `ReadLease` mode (`consistency=lease`, `KV_READ_MODE=lease`), client
+  `client.Lease`, kvctl/kvbench flags, smoke test lease read.
+- Benchmarks: in-process lease get 0.40 µs vs ReadIndex 39.5 µs; HTTP
+  3-node 100% reads 11,890 -> 24,410 ops/s, read p50 1.19 -> 0.47 ms.
+
+Tests: 127 tests + 1 fuzz target, all passing with `-race`; lint 0
+issues. New: 7 in `raft/lease_test.go` (incl.
+`TestLeaseExpiresBeforeAnyNewLeader`, verified to fail with the restart
+vote guard removed), 2 porcupine tests with lease reads (crashes +
+partitions + drops + snapshots; transfers + partitions).
+
 ## Possible future work
 
 1. Spool incoming snapshot chunks to disk (only matters with a streaming
    state machine).
-2. Leader leases as an opt-in read mode (faster reads, depends on bounded
-   clock drift).
+2. Follower reads with ReadIndex forwarded to the leader (spread read load).
+3. `KV_MAX_CLOCK_DRIFT` env var for kvnode.
 
 ## Notes for the next session
 

@@ -6,7 +6,9 @@ etcd/raft or hashicorp/raft). It includes leader election with pre-vote and
 check-quorum, log replication with fast conflict backtracking, a
 **write-ahead log with group commit**, snapshots with log compaction,
 **single-server membership changes** with learner catch-up,
-**leadership transfer** (TimeoutNow), **linearizable reads via ReadIndex**,
+**leadership transfer** (TimeoutNow), **linearizable reads via ReadIndex**
+and opt-in **leader leases** (reads with no quorum round trip, about 2x read
+throughput),
 and **Prometheus metrics** with alert rules and a provisioned **Grafana
 dashboard**.
 It is tested against a fault-injecting simulated network, and every
@@ -32,14 +34,14 @@ $ go run ./cmd/kvctl remove-member n1                   # shrink again
 
 | Area | What's implemented |
 |------|--------------------|
-| Leader election | Randomised timeouts, **pre-vote** (a rejoining partitioned node can't depose a healthy leader), **check-quorum** (a leader that loses its majority steps down) |
+| Leader election | Randomised timeouts, **pre-vote** (a rejoining partitioned node can't depose a healthy leader), **check-quorum** (a leader that loses its majority steps down), **leader stickiness** (followers ignore vote requests while they hear from a live leader) |
 | Replication | Per-peer replicator goroutines with batching (up to 512 entries/RPC), **fast backtracking** by conflicting term, commit only of current-term entries (§5.4.2), leader no-op on election |
 | Persistence | Append-only **write-ahead log** (CRC-framed records, torn-tail recovery, corruption detection); **group commit**: concurrent proposals share one fsync, and the leader replicates before its own fsync finishes (thesis §10.2.1); followers fsync before acknowledging |
 | Snapshots | Service-driven snapshots when the WAL exceeds a threshold, log compaction (WAL rewrite), chunked, resumable `InstallSnapshot` for lagging followers, crash between snapshot and WAL rewrite reconciled on restart |
 | Membership | **Single-server add/remove** (thesis §4.1) through the log; new servers catch up as **non-voting learners** first; a leader can remove itself; uncommitted changes revert when overwritten; admin API + `kvctl add-member/remove-member` |
 | Leadership transfer | **TimeoutNow** (thesis §3.10): the leader stops taking writes, catches the target up and tells it to campaign at once; abandoned after an election timeout. Used by `POST /v1/leader/transfer` / `kvctl transfer-leader`, on `SIGTERM` (graceful shutdown) and when a leader removes itself |
 | Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI; provisioned **Grafana dashboard** (24 panels); a test checks every dashboard and alert query against the series a node really exports |
-| Reads | **ReadIndex** (linearizable, no log write), log reads (linearizable, slower), stale local reads (fast, any node) |
+| Reads | **ReadIndex** (linearizable, no log write), **leader-lease reads** (linearizable under a clock-drift bound, no network round trip while the lease holds, falls back to ReadIndex), log reads (linearizable, slower), stale local reads (fast, any node) |
 | KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent) |
 | Exactly-once writes | Client ID + sequence number dedup table, replicated and included in snapshots, deterministic bounded eviction |
 | API | JSON over HTTP; followers answer `421` with the leader's address; Go client follows hints and retries safely |
@@ -107,7 +109,7 @@ no disk write.
 
 | Path | Responsibility |
 |------|----------------|
-| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries), `snapshot.go` (chunked InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
+| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries), `snapshot.go` (chunked InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `lease.go` (leader leases), `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
 | `kv/` | Replicated state machine (`statemachine.go`) and the server that drives it through Raft (`server.go`) |
 | `simnet/` | In-process fault-injecting network used by the tests |
 | `internal/lincheck/` | Porcupine model and history recorder |
@@ -177,7 +179,7 @@ are ignored on restart (addresses in `-peers` are still used to reach peers).
 
 | Method & path | Body | Result |
 |---|---|---|
-| `GET /v1/kv/{key...}?consistency=index\|log\|stale` | | `200 {"key","value","found":true,"index"}` or `404` |
+| `GET /v1/kv/{key...}?consistency=index\|lease\|log\|stale` | | `200 {"key","value","found":true,"index"}` or `404` |
 | `PUT /v1/kv/{key...}` | raw value | `200` |
 | `POST /v1/kv/{key...}` | `{"op":"append","value":"..."}` | `200` with the new value |
 | `POST /v1/kv/{key...}` | `{"op":"cas","expected":"old","value":"new"}` or `{"op":"cas","expect_absent":true,"value":"new"}` | `200 {"swapped":true\|false, "value": current}` |
@@ -218,7 +220,7 @@ change or transfer target.
 | `KV_REQUEST_TIMEOUT` | `3s` | per-client-request timeout |
 | `KV_MAX_RAFT_STATE` | `8388608` | snapshot when the write-ahead log exceeds this many bytes (0 = never) |
 | `KV_SNAPSHOT_CHUNK_SIZE` | `1048576` | max snapshot bytes per InstallSnapshot RPC when catching up a follower |
-| `KV_READ_MODE` | `index` | default read consistency: `index`, `log` or `stale` |
+| `KV_READ_MODE` | `index` | default read consistency: `index`, `lease`, `log` or `stale` |
 | `KV_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
 ## Testing
@@ -240,6 +242,21 @@ unreliable churn with crash-restart, pre-vote preventing disruption (and a
 control test showing disruption without it), check-quorum step-down,
 ReadIndex (including an isolated leader that must *not* serve a read), and
 snapshot install under disconnects, crashes and an unreliable network.
+
+**Leader lease tests** (`raft/lease_test.go`) show a leader answering a read
+with every follower unreachable while its lease holds, and refusing once it
+has run out; a new leader falling back to ReadIndex until a quorum has
+acknowledged it; followers ignoring vote requests (without adopting the
+term) while they hear from a leader, except the election a transfer started;
+a restarted node withholding votes for an election timeout; and a leader
+giving up its lease for the term once it has sent `TimeoutNow`.
+`TestLeaseExpiresBeforeAnyNewLeader` is the safety check: it isolates a
+leader that keeps serving lease reads, restarts the two followers that
+acknowledged its lease (so they forget it) and brings back two nodes that
+were away and want to campaign, then asserts the last lease read happened
+before any new leader appeared. With the restart vote guard switched off
+this test fails: a new leader is elected while the old one still serves
+reads.
 
 **Chunked snapshot tests** (`raft/snapshot_test.go`) drive the follower
 side directly: nothing is installed before the final chunk, duplicate and
@@ -305,6 +322,8 @@ time, and check the history with porcupine:
 | `TestLinearizableMembershipAndPartitions` | membership churn + partitions + unreliable network + snapshots | ~900 |
 | `TestLinearizableLeadershipTransfers` | leadership moved to a random voter every 50–250 ms, ~20 transfers in 4 s | ~26,000 |
 | `TestLinearizableTransfersAndPartitions` | transfers + partitions + unreliable network + snapshots | ~550 |
+| `TestLinearizableLeaseReads` | most reads through leases; drops, partitions, crashes (restarted voters) and snapshots, 5 nodes, 7 clients | ~900 |
+| `TestLinearizableLeaseReadsWithTransfers` | lease reads + ~17 leadership transfers + partitions | ~14,000 |
 | `TestLinearizableChunkedSnapshots` | partitions + crashes + unreliable network, snapshots streamed in 64-byte chunks | ~400 |
 | `TestLinearizableEverything` | drops, partitions, crashes and snapshots at once, 5 nodes, 7 clients | ~1,000 |
 
@@ -343,8 +362,24 @@ state-machine overhead; `make bench`, parallel clients):
 | `get`, through the log | 45 µs | ~22,000 ops/s |
 | `get`, stale local | 0.11 µs | ~9M ops/s |
 
-**ReadIndex is still the cheapest linearizable read**: it costs one
-heartbeat round instead of a log append, an fsync on a majority and an apply.
+| `get`, leader lease | 0.40 µs | ~2.5M ops/s |
+
+Without leases, **ReadIndex is the cheapest linearizable read**: it costs
+one heartbeat round instead of a log append, an fsync on a majority and an
+apply. A lease removes that round as well (100x in-process).
+
+**Leader-lease reads over HTTP** (same 3-node cluster on one machine as
+above, `kvbench -clients 16 -duration 8s`, 100-byte values, two runs each,
+back to back; loopback networking, so this is the CPU and scheduling cost of
+the heartbeat round, and the gap grows with real network latency):
+
+| Workload | ReadIndex | Lease | Read p50 / p99, ReadIndex | Read p50 / p99, lease |
+|---|---|---|---|---|
+| 100% reads | 11,890 ops/s | **24,410 ops/s** (2.1x) | 1.19 ms / 3.9 ms | **0.47 ms** / 3.2 ms |
+| 95% reads | 8,590–8,910 ops/s | **15,550–15,930 ops/s** (1.8x) | 1.6 ms / 5.0 ms | **0.62 ms** / 4.2 ms |
+
+During those runs the leader served 434,561 lease reads with 0 fallbacks to
+ReadIndex: heartbeats every 50 ms keep renewing a 270 ms lease.
 
 **Failover with and without leadership transfer** (docker-compose cluster,
 300 ms election timeout; time from the stop/kill command until another node
@@ -371,10 +406,32 @@ leader's first heartbeat.
   so clients fail over quickly instead of timing out. Followers deny
   pre-votes while they have heard from a leader within the minimum election
   timeout (leader stickiness).
-- **ReadIndex instead of leases.** Leases depend on bounded clock drift;
-  ReadIndex only needs a quorum round trip and is safe under arbitrary
-  timing. The leader's election no-op guarantees its commit index is current
-  before it serves reads.
+- **ReadIndex by default, leases opt-in.** ReadIndex only needs a quorum
+  round trip and is safe under arbitrary timing; the leader's election no-op
+  guarantees its commit index is current before it serves reads. Leases
+  (`consistency=lease`, thesis §6.4.1) skip the round trip but are only
+  linearizable if clock *rates* differ by less than `MaxClockDrift` (default
+  10%; each node measures intervals on its own monotonic clock, so
+  wall-clock offsets and NTP jumps do not matter) and every node uses the
+  same election timeout. How the lease is made safe:
+  - **Leader stickiness on real votes too.** A follower that heard from a
+    leader less than a minimum election timeout ago ignores `RequestVote`
+    entirely, without adopting the candidate's term (as etcd does with
+    check-quorum), so a heartbeat a quorum acknowledged at time t rules out
+    any other leader before t + election timeout.
+  - **The lease is measured from the send time** of the acknowledged
+    heartbeat, never the reply time, and lasts
+    `ElectionTimeout × (1 − MaxClockDrift)` (270 ms with the defaults).
+  - **A restarted node withholds votes for an election timeout**: it may
+    have acknowledged the leader just before crashing and forgotten it. A
+    test shows the overlap this prevents.
+  - **Leadership transfer bypasses stickiness** (the `TimeoutNow` election
+    is flagged), so a leader that has sent `TimeoutNow` serves no lease reads
+    for the rest of its term, even if the transfer fails.
+  - Without a valid lease (new leader, isolated leader, transfer in
+    progress) a lease read falls back to ReadIndex, which renews the lease.
+    `raftkv_raft_lease_reads_total` and `raftkv_raft_lease_read_fallbacks_total`
+    count both paths.
 - **Exactly-once via sessions in the state machine.** Dedup state is part of
   the replicated state (and of snapshots), so a retry routed to a new leader
   after failover still sees the original result. Eviction is by least-recent
@@ -433,5 +490,7 @@ leader's first heartbeat.
 - Chunks of a snapshot are buffered in memory on the follower before
   install; very large state would want to spool them to disk.
 - The WAL is one file rewritten at each snapshot rather than segments.
-- A crashed (rather than stopped) leader still costs an election timeout;
-  leases could shorten that at the price of depending on clock drift.
+- A crashed (rather than stopped) leader still costs an election timeout
+  before a new one is elected (leases do not change that: they make reads
+  cheaper, not failover faster).
+- `MaxClockDrift` is a library option only; `kvnode` uses the 10% default.
