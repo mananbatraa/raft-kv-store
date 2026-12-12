@@ -52,6 +52,14 @@ F=$(( (L + 1) % 3 ))
 code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data x "localhost:${PORTS[$F]}/v1/kv/k")
 [ "$code" = "421" ] || { echo "follower returned $code, want 421" >&2; exit 1; }
 
+# ...but serve linearizable follower reads themselves (read index from the leader).
+for mode in follower follower-lease; do
+  fr=$(curl -fsS "localhost:${PORTS[$F]}/v1/kv/key9?consistency=$mode" | sed -E 's/.*"value":"([^"]*)".*/\1/')
+  [ "$fr" = "value9" ] || { echo "$mode read on follower failed: $fr" >&2; exit 1; }
+done
+curl -fsS "localhost:${PORTS[$F]}/v1/status" | grep -q '"follower_reads":2' \
+  || { echo "follower did not count its follower reads" >&2; exit 1; }
+
 echo "stopping leader ${NODES[$L]}"
 $COMPOSE stop "${NODES[$L]}"
 sleep 1

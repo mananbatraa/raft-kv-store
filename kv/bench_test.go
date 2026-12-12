@@ -76,6 +76,56 @@ func benchmarkGet(b *testing.B, mode kv.ReadMode) {
 	})
 }
 
+// BenchmarkGetFollower serves linearizable reads on a follower, which
+// asks the leader for a read index (one RPC per batch of concurrent reads).
+func BenchmarkGetFollower(b *testing.B) { benchmarkFollowerGet(b, kv.ReadFollower) }
+
+// BenchmarkGetFollowerLease is the same with the leader answering from its
+// lease.
+func BenchmarkGetFollowerLease(b *testing.B) { benchmarkFollowerGet(b, kv.ReadFollowerLease) }
+
+func benchmarkFollowerGet(b *testing.B, mode kv.ReadMode) {
+	c := newKVCluster(b, 3, true, 64<<10)
+	var leader, follower *kv.Server
+	deadline := time.Now().Add(5 * time.Second)
+	for leader == nil && time.Now().Before(deadline) {
+		for _, id := range c.ids {
+			if _, ok := c.server(id).Node().State(); ok {
+				leader = c.server(id)
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if leader == nil {
+		b.Fatal("no leader")
+	}
+	for _, id := range c.ids {
+		if c.server(id) != leader {
+			follower = c.server(id)
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err := leader.Propose(ctx, kv.Command{Kind: kv.OpPut, Key: "k", Value: "v"})
+	if err == nil {
+		_, err = follower.Get(ctx, "k", mode)
+	}
+	cancel()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := follower.Get(context.Background(), "k", mode); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
 func BenchmarkGetReadIndex(b *testing.B) { benchmarkGet(b, kv.ReadIndex) }
 func BenchmarkGetReadLog(b *testing.B)   { benchmarkGet(b, kv.ReadLog) }
 func BenchmarkGetStale(b *testing.B)     { benchmarkGet(b, kv.ReadStale) }

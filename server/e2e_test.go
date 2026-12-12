@@ -249,6 +249,55 @@ func TestHTTPClusterEndToEnd(t *testing.T) {
 	}
 }
 
+// TestHTTPFollowerReads: with consistency=follower the client spreads
+// reads over every node, followers forward ReadIndex to the leader over
+// the HTTP transport, and every read sees the write that preceded it.
+func TestHTTPFollowerReads(t *testing.T) {
+	c := newHTTPCluster(t, 3)
+	cl, err := client.New(c.endpoints(), client.WithBackoff(10*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := range 30 {
+		want := fmt.Sprint(i)
+		if err := cl.Put(ctx, "counter", want); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		v, found, err := cl.Get(ctx, "counter", client.Follower)
+		if err != nil || !found || v != want {
+			t.Fatalf("follower read after put %q = %q %v %v", want, v, found, err)
+		}
+	}
+	leader := c.leader()
+	served := map[string]uint64{}
+	for id, url := range c.urls {
+		raw, err := cl.Status(ctx, url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st kv.Stats
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		served[id] = st.Raft.FollowerReads
+		if id == leader && st.Raft.ReadIndexRequests == 0 {
+			t.Fatalf("leader answered no forwarded ReadIndex: %+v", st.Raft)
+		}
+	}
+	var followers uint64
+	for id, n := range served {
+		if id != leader {
+			followers += n
+		}
+	}
+	// Reads rotate over 3 nodes, so about two thirds land on followers.
+	if followers < 10 {
+		t.Fatalf("followers served %d of 30 reads (%v)", followers, served)
+	}
+}
+
 func TestClientWriteIdempotentAcrossRetries(t *testing.T) {
 	c := newHTTPCluster(t, 3)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

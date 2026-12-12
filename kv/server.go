@@ -28,21 +28,36 @@ const (
 	// holds a lease it serves reads with no quorum round trip, otherwise it
 	// falls back to ReadIndex. See raft.Node.LeaseRead.
 	ReadLease
+	// ReadFollower is linearizable with no timing assumption and can be
+	// served by any node: a non-leader gets a read index from the leader
+	// (one RPC shared by concurrent reads), waits until it has applied it
+	// and answers from its own state. Spreads read load across the
+	// cluster. See raft.Node.FollowerReadIndex.
+	ReadFollower
+	// ReadFollowerLease is ReadFollower with the leader answering from its
+	// lease, so a forwarded read costs it no quorum round; it carries
+	// ReadLease's clock assumption. See raft.Node.FollowerLeaseRead.
+	ReadFollowerLease
 )
 
-// ParseReadMode converts "index", "lease", "log" or "stale" to a ReadMode.
+// ParseReadMode converts "index", "lease", "follower", "follower-lease",
+// "log" or "stale" to a ReadMode.
 func ParseReadMode(s string) (ReadMode, error) {
 	switch s {
 	case "", "index", "linearizable":
 		return ReadIndex, nil
 	case "lease":
 		return ReadLease, nil
+	case "follower":
+		return ReadFollower, nil
+	case "follower-lease":
+		return ReadFollowerLease, nil
 	case "log":
 		return ReadLog, nil
 	case "stale", "local":
 		return ReadStale, nil
 	}
-	return 0, fmt.Errorf("unknown read mode %q (want index, lease, log or stale)", s)
+	return 0, fmt.Errorf("unknown read mode %q (want index, lease, follower, follower-lease, log or stale)", s)
 }
 
 // Errors returned by Server.
@@ -188,8 +203,13 @@ func (s *Server) Get(ctx context.Context, key string, mode ReadMode) (Result, er
 		return Result{Value: v, Found: ok, Index: s.applied}, nil
 	}
 	readIndex := s.node.ReadIndex
-	if mode == ReadLease {
+	switch mode {
+	case ReadLease:
 		readIndex = s.node.LeaseRead
+	case ReadFollower:
+		readIndex = s.node.FollowerReadIndex
+	case ReadFollowerLease:
+		readIndex = s.node.FollowerLeaseRead
 	}
 	index, err := readIndex(ctx)
 	if err != nil {

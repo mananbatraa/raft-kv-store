@@ -382,7 +382,8 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 //	                         leadership transfer did not complete (retry)
 //	421 Misdirected Request  not the leader (body names the leader if known)
 //	503 Service Unavailable  leadership lost mid-request, leadership being
-//	                         transferred, or shutting down
+//	                         transferred, no reachable leader for a
+//	                         follower read, or shutting down
 //	504 Gateway Timeout      no answer within the request timeout, or a new
 //	                         member did not catch up
 func (a *API) writeError(w http.ResponseWriter, err error) {
@@ -405,7 +406,7 @@ func (a *API) writeError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusMisdirectedRequest, ErrorResponse{Error: "not leader"})
 	case errors.Is(err, context.DeadlineExceeded):
 		writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Error: "timed out waiting for the cluster"})
-	case errors.Is(err, kv.ErrLeadershipLost), errors.Is(err, kv.ErrStopped),
+	case errors.Is(err, kv.ErrLeadershipLost), errors.Is(err, kv.ErrStopped), errors.Is(err, raft.ErrNoLeader),
 		errors.Is(err, raft.ErrStopped), errors.Is(err, context.Canceled):
 		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: err.Error()})
 	default:

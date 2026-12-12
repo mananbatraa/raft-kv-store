@@ -1,6 +1,6 @@
 // Command kvctl is a command-line client for raft-kv-store.
 //
-//	kvctl [-endpoints url,...] get <key> [-consistency index|lease|log|stale]
+//	kvctl [-endpoints url,...] get <key> [-consistency index|lease|follower|follower-lease|log|stale]
 //	kvctl put <key> <value>
 //	kvctl append <key> <value>
 //	kvctl delete <key>
@@ -39,7 +39,7 @@ func run(args []string) error {
 	}
 	endpoints := fs.String("endpoints", defEndpoints, "comma-separated node URLs (KV_ENDPOINTS)")
 	timeout := fs.Duration("timeout", 10*time.Second, "overall request timeout")
-	consistency := fs.String("consistency", "index", "read consistency: index, lease, log or stale")
+	consistency := fs.String("consistency", "index", "read consistency: index, lease, follower, follower-lease, log or stale")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

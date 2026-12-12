@@ -153,6 +153,12 @@ func (ck *clerk) do(cmd kv.Command, budget time.Duration) (kv.Result, bool) {
 		ck.seq++
 		cmd.ClientID, cmd.Seq = ck.clientID, ck.seq
 	}
+	anyNode := cmd.Kind == kv.OpGet && (ck.readMode == kv.ReadFollower || ck.readMode == kv.ReadFollowerLease)
+	if anyNode {
+		// Follower reads can be served anywhere: spread them out instead
+		// of sticking to the leader.
+		ck.next = ck.c.randIntn(len(ck.c.ids))
+	}
 	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
 		id := ck.c.ids[ck.next%len(ck.c.ids)]
@@ -174,7 +180,7 @@ func (ck *clerk) do(cmd kv.Command, budget time.Duration) (kv.Result, bool) {
 			return res, true
 		}
 		var nle *raft.NotLeaderError
-		if errors.As(err, &nle) && nle.LeaderID != "" {
+		if errors.As(err, &nle) && nle.LeaderID != "" && !anyNode {
 			for i, other := range ck.c.ids {
 				if other == nle.LeaderID {
 					ck.next = i
@@ -225,7 +231,7 @@ func TestKVBasicOperations(t *testing.T) {
 	if r := ck.get(t, "a"); r.Found {
 		t.Fatalf("deleted key still found: %+v", r)
 	}
-	for _, mode := range []kv.ReadMode{kv.ReadLog, kv.ReadIndex, kv.ReadLease} {
+	for _, mode := range []kv.ReadMode{kv.ReadLog, kv.ReadIndex, kv.ReadLease, kv.ReadFollower, kv.ReadFollowerLease} {
 		ck.readMode = mode
 		ck.put(t, "m", fmt.Sprint(mode))
 		if r := ck.get(t, "m"); r.Value != fmt.Sprint(mode) {
@@ -301,6 +307,8 @@ type linOpts struct {
 	minOps   int
 	// lease serves most reads with ReadLease instead of ReadIndex.
 	lease bool
+	// follower serves most reads with ReadFollower on a random node.
+	follower bool
 }
 
 func runLinearizability(t *testing.T, o linOpts) *kvCluster {
@@ -332,8 +340,12 @@ func runLinearizability(t *testing.T, o linOpts) *kvCluster {
 					switch r := rng.Intn(4); {
 					case r == 0:
 						ck.readMode = kv.ReadLog
+					case o.follower && o.lease:
+						ck.readMode = kv.ReadFollowerLease
 					case o.lease:
 						ck.readMode = kv.ReadLease
+					case o.follower:
+						ck.readMode = kv.ReadFollower
 					default:
 						ck.readMode = kv.ReadIndex
 					}
@@ -664,5 +676,90 @@ func TestLinearizableLeaseReadsWithTransfers(t *testing.T) {
 	t.Logf("%d leadership transfers, %d reads served from a lease", transfers.Load(), c.leaseReads())
 	if c.leaseReads() == 0 {
 		t.Fatal("no read was served from a lease")
+	}
+}
+
+// followerReads sums the reads non-leaders served with a read index from
+// the leader (survivors only: counters reset on restart).
+func (c *kvCluster) followerReads() uint64 {
+	var total uint64
+	for _, id := range c.ids {
+		if srv := c.server(id); srv != nil {
+			total += srv.Stats().Raft.FollowerReads
+		}
+	}
+	return total
+}
+
+// TestLinearizableFollowerReads serves reads on random nodes through
+// forwarded ReadIndex while the network partitions: a follower cut off
+// from the leader, or asking a deposed leader, must fail rather than
+// answer from stale state.
+func TestLinearizableFollowerReads(t *testing.T) {
+	c := runLinearizability(t, linOpts{nodes: 5, clients: 7, reliable: true, duration: 5 * time.Second,
+		nemesis: partitionNemesis, minOps: 50, follower: true})
+	t.Logf("%d reads served by followers", c.followerReads())
+	if c.followerReads() == 0 {
+		t.Fatal("no read was served by a follower")
+	}
+}
+
+// TestLinearizableFollowerReadsEverything adds message loss, crashes and
+// snapshots (a follower may catch up from a snapshot before it can serve).
+func TestLinearizableFollowerReadsEverything(t *testing.T) {
+	c := runLinearizability(t, linOpts{nodes: 5, clients: 7, reliable: false, maxRaft: 4000,
+		duration: 6 * time.Second, nemesis: bothNemeses, minOps: 30, follower: true})
+	t.Logf("%d reads served by followers (survivors only)", c.followerReads())
+}
+
+// TestLinearizableFollowerReadsWithTransfers moves leadership around while
+// followers forward reads, so ReadIndex RPCs keep landing on old leaders.
+func TestLinearizableFollowerReadsWithTransfers(t *testing.T) {
+	var transfers atomic.Int64
+	c := runLinearizability(t, linOpts{nodes: 3, clients: 5, reliable: true, duration: 4 * time.Second,
+		nemesis: transferNemesis(&transfers), minOps: 100, follower: true})
+	t.Logf("%d leadership transfers, %d reads served by followers", transfers.Load(), c.followerReads())
+	if c.followerReads() == 0 {
+		t.Fatal("no read was served by a follower")
+	}
+}
+
+// TestLinearizableFollowerLeaseReads: followers forward reads that the
+// leader answers from its lease, under partitions, crashes (restarted
+// voters must not elect a new leader inside an old lease), message loss
+// and snapshots.
+func TestLinearizableFollowerLeaseReads(t *testing.T) {
+	c := runLinearizability(t, linOpts{nodes: 5, clients: 7, reliable: false, maxRaft: 4000,
+		duration: 6 * time.Second, nemesis: bothNemeses, minOps: 30, follower: true, lease: true})
+	t.Logf("%d reads served by followers, %d from a lease (survivors only)", c.followerReads(), c.leaseReads())
+}
+
+// TestFollowerReadSeesLatestWrite: right after a write commits, a follower
+// read on every node returns it, even on a follower that has not applied
+// it yet (it waits for the read index instead of answering stale data).
+func TestFollowerReadSeesLatestWrite(t *testing.T) {
+	c := newKVCluster(t, 3, true, 0)
+	ck := c.clerk("w")
+	for i := range 20 {
+		val := fmt.Sprint(i)
+		ck.put(t, "k", val)
+		mode := kv.ReadFollower
+		if i%2 == 1 {
+			mode = kv.ReadFollowerLease
+		}
+		for _, id := range c.ids {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			r, err := c.server(id).Get(ctx, "k", mode)
+			cancel()
+			if err != nil {
+				t.Fatalf("%s follower read: %v", id, err)
+			}
+			if r.Value != val {
+				t.Fatalf("%s follower read %q after write %q committed", id, r.Value, val)
+			}
+		}
+	}
+	if c.followerReads() == 0 {
+		t.Fatal("follower reads not counted")
 	}
 }

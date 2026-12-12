@@ -32,6 +32,22 @@ const (
 	Lease        Consistency = "lease" // leader lease: no quorum round trip while it holds
 	LogRead      Consistency = "log"   // read through the Raft log
 	Stale        Consistency = "stale" // any node's local state
+	// Follower is linearizable like Linearizable, but any node answers: a
+	// follower gets a read index from the leader and serves the read
+	// itself. The client spreads these reads over all endpoints.
+	Follower Consistency = "follower"
+	// FollowerLease is Follower with the leader answering from its lease
+	// (no quorum round while it holds one); same clock assumption as Lease.
+	FollowerLease Consistency = "follower-lease"
+)
+
+// route says which node a request goes to.
+type route int
+
+const (
+	routeLeader route = iota // the leader (learned from responses)
+	routeAny                 // the leader if known, else any node; never updates the leader
+	routeSpread              // round-robin over all endpoints
 )
 
 // Client talks to a cluster. Writes from one Client are serialised (duplicate
@@ -48,7 +64,19 @@ type Client struct {
 
 	mu     sync.Mutex
 	leader string
+	rr     int // next endpoint for routeSpread
 }
+
+// sharedTransport is the default transport of every Client. Go's default
+// keeps only 2 idle connections per host, so a process with many
+// concurrent requests (kvbench, or a busy application) would open and
+// close a TCP connection for most of them.
+var sharedTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 1024
+	t.MaxIdleConnsPerHost = 256
+	return t
+}()
 
 // Option customises a Client.
 type Option func(*Client)
@@ -68,7 +96,7 @@ func New(endpoints []string, opts ...Option) (*Client, error) {
 		return nil, errors.New("client: no endpoints")
 	}
 	c := &Client{
-		http:    &http.Client{Timeout: 10 * time.Second},
+		http:    &http.Client{Timeout: 10 * time.Second, Transport: sharedTransport},
 		backoff: 20 * time.Millisecond,
 	}
 	for _, e := range endpoints {
@@ -93,7 +121,14 @@ func (c *Client) Get(ctx context.Context, key string, consistency Consistency) (
 	if consistency != "" {
 		path += "?consistency=" + string(consistency)
 	}
-	resp, err := c.do(ctx, http.MethodGet, path, nil, nil, consistency == Stale)
+	r := routeLeader
+	switch consistency {
+	case Stale:
+		r = routeAny
+	case Follower, FollowerLease:
+		r = routeSpread
+	}
+	resp, err := c.do(ctx, http.MethodGet, path, nil, nil, r)
 	if err != nil {
 		return "", false, err
 	}
@@ -169,7 +204,7 @@ func (c *Client) TransferLeadership(ctx context.Context, target string) (*server
 }
 
 func (c *Client) members(ctx context.Context, method, path string, body []byte) (*server.MembersResponse, error) {
-	raw, err := c.doRaw(ctx, method, path, body, nil, false)
+	raw, err := c.doRaw(ctx, method, path, body, nil, routeLeader)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +244,7 @@ func (c *Client) write(ctx context.Context, method, key string, body []byte) (*s
 		server.HeaderClientID: c.clientID,
 		server.HeaderSeq:      strconv.FormatUint(c.seq, 10),
 	}
-	return c.do(ctx, method, "/v1/kv/"+url.PathEscape(key), body, headers, false)
+	return c.do(ctx, method, "/v1/kv/"+url.PathEscape(key), body, headers, routeLeader)
 }
 
 // APIError is a non-retryable error returned by the server.
@@ -221,8 +256,8 @@ type APIError struct {
 func (e *APIError) Error() string { return fmt.Sprintf("kv: %d: %s", e.Status, e.Message) }
 
 // do sends a KV request (see doRaw) and decodes the response.
-func (c *Client) do(ctx context.Context, method, path string, body []byte, headers map[string]string, anyNode bool) (*server.KVResponse, error) {
-	raw, err := c.doRaw(ctx, method, path, body, headers, anyNode)
+func (c *Client) do(ctx context.Context, method, path string, body []byte, headers map[string]string, r route) (*server.KVResponse, error) {
+	raw, err := c.doRaw(ctx, method, path, body, headers, r)
 	if err != nil {
 		return nil, err
 	}
@@ -234,14 +269,15 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, heade
 }
 
 // doRaw sends a request, retrying on other nodes until ctx expires, and
-// returns the body of a 200 or 404 response. With anyNode the first
-// reachable node answers (stale reads).
-func (c *Client) doRaw(ctx context.Context, method, path string, body []byte, headers map[string]string, anyNode bool) ([]byte, error) {
+// returns the body of a 200 or 404 response. With routeAny the first
+// reachable node answers (stale reads); with routeSpread requests rotate
+// over every endpoint (follower reads).
+func (c *Client) doRaw(ctx context.Context, method, path string, body []byte, headers map[string]string, r route) ([]byte, error) {
 	backoff := c.backoff
 	var lastErr error
 	for attempt := 0; ; attempt++ {
-		endpoint := c.pick(attempt)
-		resp, retry, err := c.once(ctx, endpoint, method, path, body, headers, anyNode)
+		endpoint := c.pick(attempt, r)
+		resp, retry, err := c.once(ctx, endpoint, method, path, body, headers, r != routeLeader)
 		if err == nil {
 			return resp, nil
 		}
@@ -258,9 +294,14 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body []byte, he
 	}
 }
 
-func (c *Client) pick(attempt int) string {
+func (c *Client) pick(attempt int, r route) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if r == routeSpread {
+		e := c.endpoints[c.rr%len(c.endpoints)]
+		c.rr++
+		return e
+	}
 	if c.leader != "" {
 		return c.leader
 	}

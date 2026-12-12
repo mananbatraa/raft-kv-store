@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -56,6 +57,7 @@ func TestErrorMapping(t *testing.T) {
 		{kv.ErrLeadershipLost, http.StatusServiceUnavailable},
 		{kv.ErrStopped, http.StatusServiceUnavailable},
 		{raft.ErrTransferInProgress, http.StatusServiceUnavailable},
+		{fmt.Errorf("%w: n2: connection refused", raft.ErrNoLeader), http.StatusServiceUnavailable},
 		{raft.ErrTransferFailed, http.StatusConflict},
 		{raft.ErrInvalidMember, http.StatusBadRequest},
 		{errors.New("boom"), http.StatusInternalServerError},
@@ -89,6 +91,10 @@ func TestGetModesAndNotFound(t *testing.T) {
 	do(t, api, http.MethodGet, "/v1/kv/k?consistency=lease", "", nil)
 	if fs.mode != kv.ReadLease {
 		t.Fatalf("lease consistency ignored: %v", fs.mode)
+	}
+	do(t, api, http.MethodGet, "/v1/kv/k?consistency=follower", "", nil)
+	if fs.mode != kv.ReadFollower {
+		t.Fatalf("follower consistency ignored: %v", fs.mode)
 	}
 	if rec, _ := do(t, api, http.MethodGet, "/v1/kv/k?consistency=psychic", "", nil); rec.Code != 400 {
 		t.Fatalf("bad consistency: %d", rec.Code)
