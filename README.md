@@ -7,8 +7,9 @@ check-quorum, log replication with fast conflict backtracking, a
 **write-ahead log with group commit**, snapshots with log compaction,
 **single-server membership changes** with learner catch-up,
 **leadership transfer** (TimeoutNow), **linearizable reads via ReadIndex**
-and opt-in **leader leases** (reads with no quorum round trip, about 2x read
-throughput),
+opt-in **leader leases** (reads with no quorum round trip, about 2x read
+throughput), **linearizable follower reads** (any node serves the read
+after asking the leader for a read index, batched per follower),
 and **Prometheus metrics** with alert rules and a provisioned **Grafana
 dashboard**.
 It is tested against a fault-injecting simulated network, and every
@@ -41,7 +42,7 @@ $ go run ./cmd/kvctl remove-member n1                   # shrink again
 | Membership | **Single-server add/remove** (thesis §4.1) through the log; new servers catch up as **non-voting learners** first; a leader can remove itself; uncommitted changes revert when overwritten; admin API + `kvctl add-member/remove-member` |
 | Leadership transfer | **TimeoutNow** (thesis §3.10): the leader stops taking writes, catches the target up and tells it to campaign at once; abandoned after an election timeout. Used by `POST /v1/leader/transfer` / `kvctl transfer-leader`, on `SIGTERM` (graceful shutdown) and when a leader removes itself |
 | Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI; provisioned **Grafana dashboard** (24 panels); a test checks every dashboard and alert query against the series a node really exports |
-| Reads | **ReadIndex** (linearizable, no log write), **leader-lease reads** (linearizable under a clock-drift bound, no network round trip while the lease holds, falls back to ReadIndex), log reads (linearizable, slower), stale local reads (fast, any node) |
+| Reads | **ReadIndex** (linearizable, no log write), **leader-lease reads** (linearizable under a clock-drift bound, no network round trip while the lease holds, falls back to ReadIndex), **follower reads** (linearizable on any node: one forwarded ReadIndex RPC per batch of concurrent reads, optionally answered from the leader's lease), log reads (linearizable, slower), stale local reads (fast, any node, may be stale) |
 | KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent) |
 | Exactly-once writes | Client ID + sequence number dedup table, replicated and included in snapshots, deterministic bounded eviction |
 | API | JSON over HTTP; followers answer `421` with the leader's address; Go client follows hints and retries safely |
@@ -109,7 +110,7 @@ no disk write.
 
 | Path | Responsibility |
 |------|----------------|
-| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries), `snapshot.go` (chunked InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `lease.go` (leader leases), `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
+| `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries), `snapshot.go` (chunked InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `lease.go` (leader leases), `followerread.go` (forwarded ReadIndex, batching), `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
 | `kv/` | Replicated state machine (`statemachine.go`) and the server that drives it through Raft (`server.go`) |
 | `simnet/` | In-process fault-injecting network used by the tests |
 | `internal/lincheck/` | Porcupine model and history recorder |
@@ -179,7 +180,7 @@ are ignored on restart (addresses in `-peers` are still used to reach peers).
 
 | Method & path | Body | Result |
 |---|---|---|
-| `GET /v1/kv/{key...}?consistency=index\|lease\|log\|stale` | | `200 {"key","value","found":true,"index"}` or `404` |
+| `GET /v1/kv/{key...}?consistency=index\|lease\|follower\|follower-lease\|log\|stale` | | `200 {"key","value","found":true,"index"}` or `404` |
 | `PUT /v1/kv/{key...}` | raw value | `200` |
 | `POST /v1/kv/{key...}` | `{"op":"append","value":"..."}` | `200` with the new value |
 | `POST /v1/kv/{key...}` | `{"op":"cas","expected":"old","value":"new"}` or `{"op":"cas","expect_absent":true,"value":"new"}` | `200 {"swapped":true\|false, "value": current}` |
@@ -220,7 +221,7 @@ change or transfer target.
 | `KV_REQUEST_TIMEOUT` | `3s` | per-client-request timeout |
 | `KV_MAX_RAFT_STATE` | `8388608` | snapshot when the write-ahead log exceeds this many bytes (0 = never) |
 | `KV_SNAPSHOT_CHUNK_SIZE` | `1048576` | max snapshot bytes per InstallSnapshot RPC when catching up a follower |
-| `KV_READ_MODE` | `index` | default read consistency: `index`, `lease`, `log` or `stale` |
+| `KV_READ_MODE` | `index` | default read consistency: `index`, `lease`, `follower`, `follower-lease`, `log` or `stale` |
 | `KV_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
 ## Testing
@@ -257,6 +258,20 @@ were away and want to campaign, then asserts the last lease read happened
 before any new leader appeared. With the restart vote guard switched off
 this test fails: a new leader is elected while the old one still serves
 reads.
+
+**Follower read tests** (`raft/followerread_test.go`) check that every
+node gets a read index at or above the latest committed write; that 200
+concurrent reads on one follower share a handful of RPCs (2–5 in practice);
+that a follower cut off from the leader fails instead of serving local
+state; that a follower stuck in a minority with a **deposed leader** cannot
+read through it while the majority has moved on (the old leader cannot
+confirm a quorum); that stopping a follower with reads in flight returns
+promptly; and that `follower-lease` reads are answered from the leader's
+lease. `TestFollowerReadSeesLatestWrite` (kv) reads on every node right
+after each write commits, and the linearizability tests below serve reads
+on random nodes. With the follower returning its local state instead of
+waiting for the read index, both the kv test and
+`TestLinearizableFollowerReads` fail.
 
 **Chunked snapshot tests** (`raft/snapshot_test.go`) drive the follower
 side directly: nothing is installed before the final chunk, duplicate and
@@ -324,6 +339,10 @@ time, and check the history with porcupine:
 | `TestLinearizableTransfersAndPartitions` | transfers + partitions + unreliable network + snapshots | ~550 |
 | `TestLinearizableLeaseReads` | most reads through leases; drops, partitions, crashes (restarted voters) and snapshots, 5 nodes, 7 clients | ~900 |
 | `TestLinearizableLeaseReadsWithTransfers` | lease reads + ~17 leadership transfers + partitions | ~14,000 |
+| `TestLinearizableFollowerReads` | reads on random nodes via forwarded ReadIndex + partitions, 5 nodes, 7 clients | ~16,000 |
+| `TestLinearizableFollowerReadsWithTransfers` | follower reads + ~15 leadership transfers (RPCs land on old leaders) | ~20,000 |
+| `TestLinearizableFollowerReadsEverything` | follower reads + drops, partitions, crashes and snapshots | ~250–500 |
+| `TestLinearizableFollowerLeaseReads` | follower reads answered from the leader's lease + drops, partitions, crashes, snapshots | ~400 |
 | `TestLinearizableChunkedSnapshots` | partitions + crashes + unreliable network, snapshots streamed in 64-byte chunks | ~400 |
 | `TestLinearizableEverything` | drops, partitions, crashes and snapshots at once, 5 nodes, 7 clients | ~1,000 |
 
@@ -363,6 +382,8 @@ state-machine overhead; `make bench`, parallel clients):
 | `get`, stale local | 0.11 µs | ~9M ops/s |
 
 | `get`, leader lease | 0.40 µs | ~2.5M ops/s |
+| `get` on a follower, `follower` | 50 µs | ~20,000 ops/s |
+| `get` on a follower, `follower-lease` | 24 µs | ~42,000 ops/s |
 
 Without leases, **ReadIndex is the cheapest linearizable read**: it costs
 one heartbeat round instead of a log append, an fsync on a majority and an
@@ -380,6 +401,36 @@ the heartbeat round, and the gap grows with real network latency):
 
 During those runs the leader served 434,561 lease reads with 0 fallbacks to
 ReadIndex: heartbeats every 50 ms keep renewing a 270 ms lease.
+
+**Follower reads over HTTP.** Same machine, 3 `kvnode` processes each
+pinned to its own vCPU (`taskset`) and `kvbench` on the fourth, 100% reads,
+8 s per run, client spreading reads over all three nodes. "Leader CPU" is
+the leader process's CPU time divided by reads served:
+
+| Mode | 64 clients | 256 clients | Leader CPU / read (256) | Read p99 (256) |
+|---|---|---|---|---|
+| `index` | 18,680–19,200 ops/s | 36,380 ops/s | 26.8 µs (leader at 98%) | 24.4 ms |
+| `follower` | 19,040–19,330 ops/s | 35,790 ops/s | 23.8 µs (−11%) | 20.7 ms |
+| `lease` | 34,490–34,530 ops/s | 40,290 ops/s | 23.5 µs (leader at 95%) | 24.9 ms |
+| `follower-lease` | 24,470–24,810 ops/s | 40,470 ops/s | 18.6 µs (−21%) | 17.9 ms |
+
+On one 4-vCPU box the load generator tops out near 40k ops/s, so follower
+reads do not raise throughput here; what they change is *where* the work
+happens. The leader stops being the only node doing read work (followers
+went from ~0.15 s to ~5 s of CPU per run), its CPU per read drops 11–21%,
+and tail latency improves (p99 −15% and −28%). With 64 clients the extra
+hop costs latency and plain `lease` stays faster. The payoff grows on
+separate machines and across zones, where a client can read from the
+replica next to it. Batching matters: allowing 2 or 4 forwarded RPCs in
+flight per follower instead of 1 made batches smaller and `follower-lease`
+10–20% slower, so one RPC in flight it is.
+
+While measuring this, the Go client turned out to use `http.DefaultTransport`,
+which keeps only **2 idle connections per host**: with reads spread over
+three nodes, most requests opened a new TCP connection. The client now has
+its own transport (256 idle per host); follower-read throughput with 128
+clients went from 13,100–13,900 to 25,700 ops/s, while leader-only modes
+barely moved (`index` 27,300 to 28,900).
 
 **Failover with and without leadership transfer** (docker-compose cluster,
 300 ms election timeout; time from the stop/kill command until another node
@@ -432,6 +483,18 @@ leader's first heartbeat.
     progress) a lease read falls back to ReadIndex, which renews the lease.
     `raftkv_raft_lease_reads_total` and `raftkv_raft_lease_read_fallbacks_total`
     count both paths.
+- **Follower reads forward an index, not data** (thesis §6.4). A follower
+  sends the leader a `ReadIndex` RPC; the leader confirms its leadership as
+  for its own ReadIndex reads (or from its lease with `follower-lease`) and
+  returns its commit index; the follower waits until it has applied that
+  index and answers from its own state. No timing assumption beyond the
+  leader's own read path. Concurrent reads on a follower share one RPC, but
+  a read **never joins an RPC that is already in flight**: the leader may
+  have picked that index before the read started, so the read waits for the
+  next batch. A follower that cannot reach a leader returns `503`, and the
+  client retries on another node. `raftkv_raft_follower_reads_total`,
+  `raftkv_raft_read_index_forwards_total` (batching ratio) and
+  `raftkv_raft_read_index_requests_total` (on the leader) show it working.
 - **Exactly-once via sessions in the state machine.** Dedup state is part of
   the replicated state (and of snapshots), so a retry routed to a new leader
   after failover still sees the original result. Eviction is by least-recent

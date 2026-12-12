@@ -214,12 +214,37 @@ issues. New: 7 in `raft/lease_test.go` (incl.
 vote guard removed), 2 porcupine tests with lease reads (crashes +
 partitions + drops + snapshots; transfers + partitions).
 
+## Improvement run (Dec 12 2026, 1:20 PM MST): follower reads
+
+- `raft/followerread.go`: new `ReadIndex` RPC (`ReadIndexArgs{Term, From,
+  Lease}` / `ReadIndexReply{Term, Success, Index, LeaderID}`) in
+  Transport/Handler, simnet, httpraft (`/raft/read-index`) and the metrics
+  transport decorator (`read_index`). `Node.FollowerReadIndex` (leader:
+  plain ReadIndex) and `Node.FollowerLeaseRead` (leader answers via
+  LeaseRead). Per follower one forwarded RPC in flight per kind; reads that
+  arrive meanwhile queue into the next batch (never join an in-flight RPC).
+  `ErrNoLeader` -> HTTP 503. `HandleReadIndex` blocks up to an election
+  timeout. Goroutine started under `n.mu` so Stop's `wg.Wait` covers it.
+- Status/metrics: `follower_reads`, `read_index_forwards`,
+  `read_index_requests` (`raftkv_raft_*_total`).
+- kv `ReadFollower` / `ReadFollowerLease` (`consistency=follower|follower-lease`),
+  client `client.Follower`/`FollowerLease` spread reads round-robin over all
+  endpoints. Client now has its own `http.Transport` (256 idle conns/host;
+  the default 2 caused connection churn).
+- Tests: 140 top-level (was 127): 7 raft, 5 kv (4 porcupine), HTTP e2e; plus API mapping,
+  httpraft round trip, metrics; smoke test reads on a follower. Mutation
+  check: follower answering locally fails the kv and porcupine tests.
+- Benchmarks in README (taskset-pinned local cluster): same throughput on
+  one box (load generator caps ~40k), leader CPU/read −11%/−21%, p99
+  −15%/−28%; 2 or 4 RPCs in flight per follower measured slower than 1.
+
 ## Possible future work
 
 1. Spool incoming snapshot chunks to disk (only matters with a streaming
    state machine).
-2. Follower reads with ReadIndex forwarded to the leader (spread read load).
-3. `KV_MAX_CLOCK_DRIFT` env var for kvnode.
+2. `KV_MAX_CLOCK_DRIFT` env var for kvnode.
+3. Grafana panel for follower reads / forwarding batch ratio; let the Go
+   client prefer a nearby node for follower reads (zone-aware routing).
 
 ## Notes for the next session
 
