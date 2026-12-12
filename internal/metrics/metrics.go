@@ -203,6 +203,10 @@ func (t *transport) TimeoutNow(ctx context.Context, peer string, args *raft.Time
 	return observeRPC(t.m, "timeout_now", t.t.TimeoutNow, ctx, peer, args)
 }
 
+func (t *transport) ReadIndex(ctx context.Context, peer string, args *raft.ReadIndexArgs) (*raft.ReadIndexReply, error) {
+	return observeRPC(t.m, "read_index", t.t.ReadIndex, ctx, peer, args)
+}
+
 type addrTransport struct {
 	*transport
 	setter raft.PeerAddressSetter
@@ -228,14 +232,17 @@ var (
 	descIsLeader  = desc("raft", "is_leader", "1 if this node is the leader.")
 	descRole      = prometheus.NewDesc(prometheus.BuildFQName(namespace, "raft", "role"),
 		"1 for the role this node currently has.", []string{"role"}, nil)
-	descCampaigns = desc("raft", "campaigns_total", "Elections this node started since it booted.")
-	descWon       = desc("raft", "elections_won_total", "Elections this node won since it booted.")
-	descLeaseRead = desc("raft", "lease_reads_total", "Lease reads served from the leader lease without a quorum round trip.")
-	descLeaseFall = desc("raft", "lease_read_fallbacks_total", "Lease reads that fell back to ReadIndex (no valid lease).")
-	descKeys      = desc("kv", "keys", "Keys in the state machine.")
-	descStateSize = desc("kv", "raft_state_bytes", "Size of the persisted Raft log and hard state.")
-	descSnapshots = desc("kv", "snapshots_total", "Snapshots taken by this node since it booted.")
-	roles         = []string{raft.Follower.String(), raft.PreCandidate.String(), raft.Candidate.String(), raft.Leader.String()}
+	descCampaigns     = desc("raft", "campaigns_total", "Elections this node started since it booted.")
+	descWon           = desc("raft", "elections_won_total", "Elections this node won since it booted.")
+	descLeaseRead     = desc("raft", "lease_reads_total", "Lease reads served from the leader lease without a quorum round trip.")
+	descLeaseFall     = desc("raft", "lease_read_fallbacks_total", "Lease reads that fell back to ReadIndex (no valid lease).")
+	descFollowerReads = desc("raft", "follower_reads_total", "Linearizable reads this node served as a non-leader with a read index from the leader.")
+	descReadForwards  = desc("raft", "read_index_forwards_total", "ReadIndex RPCs this node sent to the leader for follower reads (concurrent reads share one).")
+	descReadIndexReqs = desc("raft", "read_index_requests_total", "ReadIndex RPCs this node answered as leader.")
+	descKeys          = desc("kv", "keys", "Keys in the state machine.")
+	descStateSize     = desc("kv", "raft_state_bytes", "Size of the persisted Raft log and hard state.")
+	descSnapshots     = desc("kv", "snapshots_total", "Snapshots taken by this node since it booted.")
+	roles             = []string{raft.Follower.String(), raft.PreCandidate.String(), raft.Candidate.String(), raft.Leader.String()}
 )
 
 func desc(subsystem, name, help string) *prometheus.Desc {
@@ -245,7 +252,7 @@ func desc(subsystem, name, help string) *prometheus.Desc {
 func (c *stateCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{descTerm, descCommit, descApplied, descApplyLag, descLastLog,
 		descStable, descSnapIndex, descLogLen, descMembers, descLearners, descIsLeader, descRole,
-		descCampaigns, descWon, descLeaseRead, descLeaseFall, descKeys, descStateSize, descSnapshots} {
+		descCampaigns, descWon, descLeaseRead, descLeaseFall, descFollowerReads, descReadForwards, descReadIndexReqs, descKeys, descStateSize, descSnapshots} {
 		ch <- d
 	}
 }
@@ -289,6 +296,9 @@ func (c *stateCollector) Collect(ch chan<- prometheus.Metric) {
 	counter(descWon, float64(r.ElectionsWon))
 	counter(descLeaseRead, float64(r.LeaseReads))
 	counter(descLeaseFall, float64(r.LeaseFallbacks))
+	counter(descFollowerReads, float64(r.FollowerReads))
+	counter(descReadForwards, float64(r.ReadIndexForwards))
+	counter(descReadIndexReqs, float64(r.ReadIndexRequests))
 	gauge(descKeys, float64(st.Keys))
 	gauge(descStateSize, float64(st.StateSize))
 	counter(descSnapshots, float64(st.Snapshots))

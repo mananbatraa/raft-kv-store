@@ -54,6 +54,7 @@ func TestStateCollector(t *testing.T) {
 			SnapshotIndex: 100, LogEntries: 25, Members: make([]raft.Member, 3),
 			Learners: []string{"n4"}, Campaigns: 2, ElectionsWon: 1,
 			LeaseReads: 40, LeaseFallbacks: 2,
+			FollowerReads: 55, ReadIndexForwards: 6, ReadIndexRequests: 11,
 		},
 		Applied: 117, Keys: 9, StateSize: 4096, Snapshots: 3,
 	}})
@@ -76,6 +77,9 @@ func TestStateCollector(t *testing.T) {
 		"raftkv_raft_elections_won_total 1",
 		"raftkv_raft_lease_reads_total 40",
 		"raftkv_raft_lease_read_fallbacks_total 2",
+		"raftkv_raft_follower_reads_total 55",
+		"raftkv_raft_read_index_forwards_total 6",
+		"raftkv_raft_read_index_requests_total 11",
 		"raftkv_kv_keys 9",
 		"raftkv_kv_raft_state_bytes 4096",
 		"raftkv_kv_snapshots_total 3",

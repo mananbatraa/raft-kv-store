@@ -111,6 +111,13 @@ type Status struct {
 	// to ReadIndex because the lease had expired or was revoked.
 	LeaseReads     uint64 `json:"lease_reads"`
 	LeaseFallbacks uint64 `json:"lease_fallbacks"`
+	// FollowerReads counts reads this node served as a non-leader with a
+	// read index from the leader; ReadIndexForwards counts the ReadIndex
+	// RPCs it sent for them (concurrent reads share one), and
+	// ReadIndexRequests counts the ones it answered as leader.
+	FollowerReads     uint64 `json:"follower_reads"`
+	ReadIndexForwards uint64 `json:"read_index_forwards"`
+	ReadIndexRequests uint64 `json:"read_index_requests"`
 }
 
 // Errors returned by Node methods.
@@ -230,6 +237,27 @@ type TimeoutNowReply struct {
 	Term uint64
 }
 
+// ReadIndexArgs is the ReadIndex RPC request: a follower asks the leader
+// for a read index so that it can serve a linearizable read itself (see
+// Node.FollowerReadIndex).
+type ReadIndexArgs struct {
+	Term uint64
+	From string
+	// Lease asks the leader to answer from its lease when it holds one
+	// (LeaseRead) instead of running a quorum round (ReadIndex).
+	Lease bool
+}
+
+// ReadIndexReply is the ReadIndex RPC response. Success is false when the
+// receiver is not leader or could not confirm its leadership; LeaderID is
+// its leader hint.
+type ReadIndexReply struct {
+	Term     uint64
+	Success  bool
+	Index    uint64
+	LeaderID string
+}
+
 // Transport sends RPCs to peers. Implementations must honour ctx for
 // cancellation and deadlines and must be safe for concurrent use.
 type Transport interface {
@@ -237,6 +265,7 @@ type Transport interface {
 	AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error)
 	InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
 	TimeoutNow(ctx context.Context, peer string, args *TimeoutNowArgs) (*TimeoutNowReply, error)
+	ReadIndex(ctx context.Context, peer string, args *ReadIndexArgs) (*ReadIndexReply, error)
 }
 
 // Handler is the receiving side of the RPCs; *Node implements it.
@@ -245,4 +274,5 @@ type Handler interface {
 	HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 	HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply
 	HandleTimeoutNow(args *TimeoutNowArgs) *TimeoutNowReply
+	HandleReadIndex(args *ReadIndexArgs) *ReadIndexReply
 }

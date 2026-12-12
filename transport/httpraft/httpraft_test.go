@@ -28,6 +28,10 @@ func (echoHandler) HandleTimeoutNow(a *raft.TimeoutNowArgs) *raft.TimeoutNowRepl
 	return &raft.TimeoutNowReply{Term: a.Term + uint64(len(a.LeaderID))}
 }
 
+func (echoHandler) HandleReadIndex(a *raft.ReadIndexArgs) *raft.ReadIndexReply {
+	return &raft.ReadIndexReply{Term: a.Term, Success: a.From == "f", Index: a.Term * 10, LeaderID: "l"}
+}
+
 func TestRoundTrip(t *testing.T) {
 	ts := httptest.NewServer(Handler(echoHandler{}))
 	defer ts.Close()
@@ -51,6 +55,10 @@ func TestRoundTrip(t *testing.T) {
 	tn, err := tr.TimeoutNow(ctx, "p", &raft.TimeoutNowArgs{Term: 7, LeaderID: "n1"})
 	if err != nil || tn.Term != 9 {
 		t.Fatalf("TimeoutNow = %+v, %v", tn, err)
+	}
+	ri, err := tr.ReadIndex(ctx, "p", &raft.ReadIndexArgs{Term: 3, From: "f"})
+	if err != nil || !ri.Success || ri.Index != 30 || ri.LeaderID != "l" {
+		t.Fatalf("ReadIndex = %+v, %v", ri, err)
 	}
 }
 

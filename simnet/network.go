@@ -262,3 +262,7 @@ func (t *transport) InstallSnapshot(ctx context.Context, peer string, args *raft
 func (t *transport) TimeoutNow(ctx context.Context, peer string, args *raft.TimeoutNowArgs) (*raft.TimeoutNowReply, error) {
 	return call(ctx, t.net, t.from, peer, args, raft.Handler.HandleTimeoutNow)
 }
+
+func (t *transport) ReadIndex(ctx context.Context, peer string, args *raft.ReadIndexArgs) (*raft.ReadIndexReply, error) {
+	return call(ctx, t.net, t.from, peer, args, raft.Handler.HandleReadIndex)
+}

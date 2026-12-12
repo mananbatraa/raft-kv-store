@@ -215,6 +215,11 @@ type Node struct {
 	electionsWon   uint64
 	leaseReads     uint64
 	leaseFallbacks uint64
+	// Follower reads (followerread.go).
+	forwarders      [2]readForwarder // [0] ReadIndex, [1] lease
+	followerReads   uint64           // reads served here with a read index from the leader
+	forwardRPCs     uint64           // ReadIndex RPCs sent to the leader for them
+	readIndexServed uint64           // ReadIndex RPCs answered as leader
 }
 
 // NewNode restores a node from cfg.Storage and starts its background
@@ -250,6 +255,7 @@ func NewNode(cfg Config) (*Node, error) {
 		}
 	}
 	n.applyCond = sync.NewCond(&n.mu)
+	n.forwarders[1].lease = true
 	n.startedAt = time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -322,6 +328,10 @@ func (n *Node) Status() Status {
 		ElectionsWon:   n.electionsWon,
 		LeaseReads:     n.leaseReads,
 		LeaseFallbacks: n.leaseFallbacks,
+
+		FollowerReads:     n.followerReads,
+		ReadIndexForwards: n.forwardRPCs,
+		ReadIndexRequests: n.readIndexServed,
 	}
 }
 

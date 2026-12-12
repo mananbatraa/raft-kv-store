@@ -22,6 +22,7 @@ const (
 	PathAppendEntries   = "/raft/append-entries"
 	PathInstallSnapshot = "/raft/install-snapshot"
 	PathTimeoutNow      = "/raft/timeout-now"
+	PathReadIndex       = "/raft/read-index"
 	contentType         = "application/x-gob"
 	// MaxBodyBytes bounds an RPC body. Snapshots arrive in chunks of
 	// raft.Config.SnapshotChunkSize, so this only needs headroom over that.
@@ -84,6 +85,11 @@ func (t *Transport) TimeoutNow(ctx context.Context, peer string, args *raft.Time
 	return post[raft.TimeoutNowReply](ctx, t, peer, PathTimeoutNow, args)
 }
 
+// ReadIndex implements raft.Transport.
+func (t *Transport) ReadIndex(ctx context.Context, peer string, args *raft.ReadIndexArgs) (*raft.ReadIndexReply, error) {
+	return post[raft.ReadIndexReply](ctx, t, peer, PathReadIndex, args)
+}
+
 func post[R any](ctx context.Context, t *Transport, peer, path string, args any) (*R, error) {
 	base, ok := t.PeerAddr(peer)
 	if !ok {
@@ -121,6 +127,7 @@ func Handler(h raft.Handler) http.Handler {
 	mux.Handle("POST "+PathAppendEntries, serve(h.HandleAppendEntries))
 	mux.Handle("POST "+PathInstallSnapshot, serve(h.HandleInstallSnapshot))
 	mux.Handle("POST "+PathTimeoutNow, serve(h.HandleTimeoutNow))
+	mux.Handle("POST "+PathReadIndex, serve(h.HandleReadIndex))
 	return mux
 }
 

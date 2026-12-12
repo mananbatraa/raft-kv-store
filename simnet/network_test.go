@@ -27,6 +27,10 @@ func (h *countingHandler) HandleTimeoutNow(a *raft.TimeoutNowArgs) *raft.Timeout
 	h.calls++
 	return &raft.TimeoutNowReply{Term: a.Term}
 }
+func (h *countingHandler) HandleReadIndex(a *raft.ReadIndexArgs) *raft.ReadIndexReply {
+	h.calls++
+	return &raft.ReadIndexReply{Term: a.Term}
+}
 
 func ping(n *Network, from, to string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
