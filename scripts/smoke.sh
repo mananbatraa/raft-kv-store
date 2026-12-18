@@ -60,6 +60,23 @@ done
 curl -fsS "localhost:${PORTS[$F]}/v1/status" | grep -q '"follower_reads":2' \
   || { echo "follower did not count its follower reads" >&2; exit 1; }
 
+# Range scan and watch, both served by a follower: list users/, then follow
+# the prefix from the list's index + 1 over server-sent events.
+list=$(curl -fsS "localhost:${PORTS[$F]}/v1/keys?prefix=users/&consistency=follower")
+echo "$list" | grep -q '"key":"users/42/name","value":"ada"' || { echo "list failed: $list" >&2; exit 1; }
+idx=$(echo "$list" | sed -E 's/.*"index":([0-9]+).*/\1/')
+watch_out=$(mktemp)
+curl -sN --max-time 3 "localhost:${PORTS[$F]}/v1/watch?prefix=users/&from=$((idx + 1))" >"$watch_out" &
+watch_pid=$!
+sleep 0.5
+put "$LP" users/7/name grace
+put "$LP" other-key ignored
+wait "$watch_pid" || true # curl exits 28 at --max-time
+grep -q '"type":"put","key":"users/7/name","value":"grace"' "$watch_out" \
+  || { echo "watch did not report the write:" >&2; cat "$watch_out" >&2; exit 1; }
+! grep -q other-key "$watch_out" || { echo "watch leaked a key outside its prefix" >&2; exit 1; }
+rm -f "$watch_out"
+
 echo "stopping leader ${NODES[$L]}"
 $COMPOSE stop "${NODES[$L]}"
 sleep 1

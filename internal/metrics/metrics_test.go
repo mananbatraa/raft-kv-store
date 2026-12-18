@@ -57,6 +57,7 @@ func TestStateCollector(t *testing.T) {
 			FollowerReads: 55, ReadIndexForwards: 6, ReadIndexRequests: 11,
 		},
 		Applied: 117, Keys: 9, StateSize: 4096, Snapshots: 3,
+		Watchers: 4, WatchEvents: 250, WatchFloor: 60,
 	}})
 	body := scrape(t, m.Handler())
 	requireLines(t, body,
@@ -83,6 +84,9 @@ func TestStateCollector(t *testing.T) {
 		"raftkv_kv_keys 9",
 		"raftkv_kv_raft_state_bytes 4096",
 		"raftkv_kv_snapshots_total 3",
+		"raftkv_kv_watchers 4",
+		"raftkv_kv_watch_events_total 250",
+		"raftkv_kv_watch_history_floor 60",
 	)
 	// The registry must be internally consistent (no duplicate or
 	// mismatched descriptors).

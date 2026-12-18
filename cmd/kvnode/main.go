@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -77,6 +78,8 @@ func run() error {
 			Logger:            logger,
 		},
 		MaxRaftState: cfg.MaxRaftState,
+		WatchHistory: cfg.WatchHistory,
+		MaxWatchers:  cfg.MaxWatchers,
 		Logger:       logger,
 	})
 	if err != nil {
@@ -90,10 +93,15 @@ func run() error {
 		RequestTimeout: cfg.RequestTimeout, Logger: logger,
 		Observer: m, Metrics: m.Handler(),
 	})
+	// Cancelled at shutdown so that open watch streams end (clients resume
+	// on another node) instead of holding Shutdown for its full timeout.
+	baseCtx, cancelStreams := context.WithCancel(context.Background())
+	defer cancelStreams()
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           api,
 		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -112,6 +120,7 @@ func run() error {
 		logger.Info("shutting down")
 		handOffLeadership(srv.Node(), 2*cfg.ElectionTimeout, logger)
 	}
+	cancelStreams()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return httpSrv.Shutdown(shutdownCtx)

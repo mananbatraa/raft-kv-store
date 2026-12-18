@@ -242,6 +242,9 @@ var (
 	descKeys          = desc("kv", "keys", "Keys in the state machine.")
 	descStateSize     = desc("kv", "raft_state_bytes", "Size of the persisted Raft log and hard state.")
 	descSnapshots     = desc("kv", "snapshots_total", "Snapshots taken by this node since it booted.")
+	descWatchers      = desc("kv", "watchers", "Open watch streams on this node.")
+	descWatchEvents   = desc("kv", "watch_events_total", "Change events delivered to watchers since boot.")
+	descWatchFloor    = desc("kv", "watch_history_floor", "Highest log index whose change events may be missing from this node's watch history.")
 	roles             = []string{raft.Follower.String(), raft.PreCandidate.String(), raft.Candidate.String(), raft.Leader.String()}
 )
 
@@ -252,7 +255,8 @@ func desc(subsystem, name, help string) *prometheus.Desc {
 func (c *stateCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{descTerm, descCommit, descApplied, descApplyLag, descLastLog,
 		descStable, descSnapIndex, descLogLen, descMembers, descLearners, descIsLeader, descRole,
-		descCampaigns, descWon, descLeaseRead, descLeaseFall, descFollowerReads, descReadForwards, descReadIndexReqs, descKeys, descStateSize, descSnapshots} {
+		descCampaigns, descWon, descLeaseRead, descLeaseFall, descFollowerReads, descReadForwards, descReadIndexReqs, descKeys, descStateSize, descSnapshots,
+		descWatchers, descWatchEvents, descWatchFloor} {
 		ch <- d
 	}
 }
@@ -302,4 +306,7 @@ func (c *stateCollector) Collect(ch chan<- prometheus.Metric) {
 	gauge(descKeys, float64(st.Keys))
 	gauge(descStateSize, float64(st.StateSize))
 	counter(descSnapshots, float64(st.Snapshots))
+	gauge(descWatchers, float64(st.Watchers))
+	counter(descWatchEvents, float64(st.WatchEvents))
+	gauge(descWatchFloor, float64(st.WatchFloor))
 }

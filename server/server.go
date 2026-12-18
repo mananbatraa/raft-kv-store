@@ -34,6 +34,14 @@ type Store interface {
 	Stats() kv.Stats
 }
 
+// Watchable is implemented by stores that support range scans and watches
+// (kv.Server does). The /v1/keys and /v1/watch endpoints exist only when
+// the store implements it.
+type Watchable interface {
+	Range(ctx context.Context, req kv.RangeRequest) (kv.RangeResult, error)
+	Watch(ctx context.Context, req kv.WatchRequest) (*kv.Watcher, error)
+}
+
 // Membership is the subset of raft.Node the admin endpoints need.
 type Membership interface {
 	Members() []raft.Member
@@ -62,6 +70,9 @@ type Options struct {
 	Observer RequestObserver
 	// Metrics, when set, is served at GET /metrics.
 	Metrics http.Handler
+	// WatchProgressInterval is how often an idle watch stream gets a
+	// progress event, which doubles as a keep-alive (default 5s).
+	WatchProgressInterval time.Duration
 }
 
 // RequestObserver records client API requests, labelled by route pattern
@@ -90,12 +101,20 @@ func New(store Store, raftHandler raft.Handler, opts Options) *API {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	if opts.WatchProgressInterval == 0 {
+		opts.WatchProgressInterval = 5 * time.Second
+	}
 	a := &API{store: store, opts: opts, log: opts.Logger, mux: http.NewServeMux()}
 	a.handle("GET /v1/kv/{key...}", a.handleGet)
 	a.handle("PUT /v1/kv/{key...}", a.handlePut)
 	a.handle("DELETE /v1/kv/{key...}", a.handleDelete)
 	a.handle("POST /v1/kv/{key...}", a.handlePost)
 	a.handle("GET /v1/status", a.handleStatus)
+	if ws, ok := store.(Watchable); ok {
+		a.handle("GET /v1/keys", func(w http.ResponseWriter, r *http.Request) { a.handleList(w, r, ws) })
+		// Not instrumented: a stream's lifetime is not a request latency.
+		a.mux.HandleFunc("GET /v1/watch", func(w http.ResponseWriter, r *http.Request) { a.handleWatch(w, r, ws) })
+	}
 	if opts.Membership != nil {
 		a.handle("GET /v1/members", a.handleMembers)
 		a.handle("POST /v1/members", a.handleAddMember)
@@ -140,6 +159,9 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 // ServeHTTP implements http.Handler.
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.mux.ServeHTTP(w, r) }
 
@@ -157,6 +179,9 @@ type ErrorResponse struct {
 	Error      string `json:"error"`
 	LeaderID   string `json:"leader_id,omitempty"`
 	LeaderAddr string `json:"leader_addr,omitempty"`
+	// CompactedIndex comes with 410 Gone: watches can resume from
+	// CompactedIndex+1 on this node.
+	CompactedIndex uint64 `json:"compacted_index,omitempty"`
 }
 
 // PostRequest is the body of POST /v1/kv/{key...}.
@@ -167,15 +192,25 @@ type PostRequest struct {
 	ExpectAbsent bool   `json:"expect_absent,omitempty"`
 }
 
+// readMode returns the ?consistency= mode of r, or the default. On error it
+// has written a 400.
+func (a *API) readMode(w http.ResponseWriter, r *http.Request) (kv.ReadMode, bool) {
+	q := r.URL.Query().Get("consistency")
+	if q == "" {
+		return a.opts.DefaultReadMode, true
+	}
+	m, err := kv.ParseReadMode(q)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return 0, false
+	}
+	return m, true
+}
+
 func (a *API) handleGet(w http.ResponseWriter, r *http.Request) {
-	mode := a.opts.DefaultReadMode
-	if q := r.URL.Query().Get("consistency"); q != "" {
-		m, err := kv.ParseReadMode(q)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
-			return
-		}
-		mode = m
+	mode, ok := a.readMode(w, r)
+	if !ok {
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), a.opts.RequestTimeout)
 	defer cancel()
@@ -380,7 +415,10 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 //	409 Conflict             another membership change is in progress, the
 //	                         change was lost to a leader change, or a
 //	                         leadership transfer did not complete (retry)
+//	410 Gone                 a watch asked for events this node no longer
+//	                         keeps (list again, then watch from its index)
 //	421 Misdirected Request  not the leader (body names the leader if known)
+//	429 Too Many Requests    the node is at its watcher limit
 //	503 Service Unavailable  leadership lost mid-request, leadership being
 //	                         transferred, no reachable leader for a
 //	                         follower read, or shutting down
@@ -388,13 +426,18 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 //	                         member did not catch up
 func (a *API) writeError(w http.ResponseWriter, err error) {
 	var nle *raft.NotLeaderError
+	var ce *kv.CompactedError
 	switch {
+	case errors.As(err, &ce):
+		writeJSON(w, http.StatusGone, ErrorResponse{Error: "compacted", CompactedIndex: ce.Compacted})
 	case errors.Is(err, raft.ErrTransferInProgress):
 		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: err.Error()})
 	case errors.As(err, &nle):
 		writeJSON(w, http.StatusMisdirectedRequest, ErrorResponse{
 			Error: "not leader", LeaderID: nle.LeaderID, LeaderAddr: a.addrOf(nle.LeaderID),
 		})
+	case errors.Is(err, kv.ErrTooManyWatchers):
+		writeJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: err.Error()})
 	case errors.Is(err, raft.ErrInvalidMember):
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 	case errors.Is(err, raft.ErrConfigChangeInProgress), errors.Is(err, raft.ErrConfigChangeLost),

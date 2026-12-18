@@ -52,13 +52,18 @@ type httpCluster struct {
 	servers map[string]*kv.Server
 	stores  map[string]*raft.FileStorage
 	joiners map[string]bool
+	// kvCfg, when set, adjusts each node's kv.Config before it starts.
+	kvCfg func(*kv.Config)
 }
 
-func newHTTPCluster(t *testing.T, n int) *httpCluster {
+func newHTTPCluster(t *testing.T, n int, opts ...func(*httpCluster)) *httpCluster {
 	t.Helper()
 	c := &httpCluster{t: t, urls: map[string]string{}, dirs: map[string]string{},
 		swaps: map[string]*swapHandler{}, servers: map[string]*kv.Server{}, stores: map[string]*raft.FileStorage{},
 		joiners: map[string]bool{}}
+	for _, o := range opts {
+		o(c)
+	}
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("n%d", i+1)
 		c.ids = append(c.ids, id)
@@ -83,14 +88,18 @@ func (c *httpCluster) start(id string) {
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	srv, err := kv.NewServer(kv.Config{
+	cfg := kv.Config{
 		Raft: raft.Config{
 			ID: id, Peers: c.ids, Join: c.joiners[id], Transport: httpraft.NewTransport(c.urls), Storage: storage,
 			ElectionTimeout: 150 * time.Millisecond, HeartbeatInterval: 30 * time.Millisecond,
 			RPCTimeout: 100 * time.Millisecond,
 		},
 		MaxRaftState: 2000, // small, so the test exercises snapshots on disk
-	})
+	}
+	if c.kvCfg != nil {
+		c.kvCfg(&cfg)
+	}
+	srv, err := kv.NewServer(cfg)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -98,7 +107,8 @@ func (c *httpCluster) start(id string) {
 	c.servers[id] = srv
 	c.stores[id] = storage
 	c.mu.Unlock()
-	c.swaps[id].set(server.New(srv, srv.Node(), server.Options{Peers: c.urls, Membership: srv.Node()}))
+	c.swaps[id].set(server.New(srv, srv.Node(), server.Options{Peers: c.urls, Membership: srv.Node(),
+		WatchProgressInterval: 200 * time.Millisecond}))
 }
 
 // addJoiner starts a new server with no configuration, ready to be added.

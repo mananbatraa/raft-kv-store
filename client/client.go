@@ -121,14 +121,7 @@ func (c *Client) Get(ctx context.Context, key string, consistency Consistency) (
 	if consistency != "" {
 		path += "?consistency=" + string(consistency)
 	}
-	r := routeLeader
-	switch consistency {
-	case Stale:
-		r = routeAny
-	case Follower, FollowerLease:
-		r = routeSpread
-	}
-	resp, err := c.do(ctx, http.MethodGet, path, nil, nil, r)
+	resp, err := c.do(ctx, http.MethodGet, path, nil, nil, routeFor(consistency))
 	if err != nil {
 		return "", false, err
 	}
@@ -294,6 +287,17 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body []byte, he
 	}
 }
 
+// routeFor picks where a read with the given consistency goes.
+func routeFor(consistency Consistency) route {
+	switch consistency {
+	case Stale:
+		return routeAny
+	case Follower, FollowerLease:
+		return routeSpread
+	}
+	return routeLeader
+}
+
 func (c *Client) pick(attempt int, r route) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -336,7 +340,7 @@ func (c *Client) once(ctx context.Context, endpoint, method, path string, body [
 		return nil, true, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, true, err
 	}

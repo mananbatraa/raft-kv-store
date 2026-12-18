@@ -26,6 +26,8 @@ type Node struct {
 	RequestTimeout    time.Duration
 	MaxRaftState      int
 	SnapshotChunkSize int
+	WatchHistory      int // change events kept for watchers to resume from
+	MaxWatchers       int // concurrent watches per node
 	ReadMode          kv.ReadMode
 	LogLevel          string
 }
@@ -85,6 +87,8 @@ func FromEnv(getenv Getenv) (Node, error) {
 		RequestTimeout:    3 * time.Second,
 		MaxRaftState:      8 << 20,
 		SnapshotChunkSize: 1 << 20,
+		WatchHistory:      kv.DefaultWatchHistory,
+		MaxWatchers:       kv.DefaultMaxWatchers,
 		LogLevel:          orDefault(getenv("KV_LOG_LEVEL"), "info"),
 	}
 	var err error
@@ -119,9 +123,19 @@ func FromEnv(getenv Getenv) (Node, error) {
 			return n, fmt.Errorf("KV_MAX_RAFT_STATE: %w", err)
 		}
 	}
-	if v := getenv("KV_SNAPSHOT_CHUNK_SIZE"); v != "" {
-		if n.SnapshotChunkSize, err = strconv.Atoi(v); err != nil {
-			return n, fmt.Errorf("KV_SNAPSHOT_CHUNK_SIZE: %w", err)
+	ints := []struct {
+		name string
+		dst  *int
+	}{
+		{"KV_SNAPSHOT_CHUNK_SIZE", &n.SnapshotChunkSize},
+		{"KV_WATCH_HISTORY", &n.WatchHistory},
+		{"KV_MAX_WATCHERS", &n.MaxWatchers},
+	}
+	for _, i := range ints {
+		if v := getenv(i.name); v != "" {
+			if *i.dst, err = strconv.Atoi(v); err != nil {
+				return n, fmt.Errorf("%s: %w", i.name, err)
+			}
 		}
 	}
 	if n.ReadMode, err = kv.ParseReadMode(getenv("KV_READ_MODE")); err != nil {
@@ -152,6 +166,9 @@ func (n Node) Validate() error {
 	}
 	if n.SnapshotChunkSize <= 0 {
 		return fmt.Errorf("snapshot chunk size must be > 0")
+	}
+	if n.WatchHistory <= 0 || n.MaxWatchers <= 0 {
+		return fmt.Errorf("watch history and max watchers must be > 0")
 	}
 	return nil
 }

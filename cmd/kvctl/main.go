@@ -5,6 +5,8 @@
 //	kvctl append <key> <value>
 //	kvctl delete <key>
 //	kvctl cas <key> <expected|-> <new>     ("-" means "key must not exist")
+//	kvctl [-limit n] list [prefix]     (keys in order; "key<TAB>value" per line)
+//	kvctl [-from index] watch [prefix] (stream changes until interrupted)
 //	kvctl status
 //	kvctl members
 //	kvctl add-member <id> <url>   (the server must be running with -join)
@@ -17,7 +19,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mananbatraa/raft-kv-store/client"
@@ -40,6 +44,8 @@ func run(args []string) error {
 	endpoints := fs.String("endpoints", defEndpoints, "comma-separated node URLs (KV_ENDPOINTS)")
 	timeout := fs.Duration("timeout", 10*time.Second, "overall request timeout")
 	consistency := fs.String("consistency", "index", "read consistency: index, lease, follower, follower-lease, log or stale")
+	limit := fs.Int("limit", 0, "list: page size (default 1000)")
+	from := fs.Uint64("from", 0, "watch: first log index to report (default: from now)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -63,6 +69,53 @@ func run(args []string) error {
 		return nil
 	}
 	switch rest[0] {
+	case "list":
+		if len(rest) > 2 {
+			return fmt.Errorf("list takes at most 1 argument")
+		}
+		prefix := ""
+		if len(rest) == 2 {
+			prefix = rest[1]
+		}
+		opts := client.ListOptions{Prefix: prefix, Limit: *limit, Consistency: client.Consistency(*consistency)}
+		n := 0
+		for {
+			page, err := c.ListPage(ctx, opts)
+			if err != nil {
+				return err
+			}
+			for _, it := range page.Items {
+				fmt.Printf("%s\t%s\n", it.Key, it.Value)
+			}
+			n += len(page.Items)
+			if !page.More || len(page.Items) == 0 {
+				fmt.Fprintf(os.Stderr, "%d keys (index %d)\n", n, page.Index)
+				return nil
+			}
+			opts.After = page.Items[len(page.Items)-1].Key
+		}
+	case "watch":
+		if len(rest) > 2 {
+			return fmt.Errorf("watch takes at most 1 argument")
+		}
+		prefix := ""
+		if len(rest) == 2 {
+			prefix = rest[1]
+		}
+		// A watch runs until interrupted, not for -timeout.
+		wctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		cons := client.Consistency(*consistency)
+		if cons == client.Linearizable {
+			cons = client.Follower // start the watch on any node
+		}
+		w := c.Watch(wctx, prefix, client.WatchOptions{From: *from, Consistency: cons})
+		for e := range w.Events() {
+			fmt.Printf("%d\t%s\t%s\t%s\n", e.Index, e.Type, e.Key, e.Value)
+		}
+		if err := w.Err(); err != nil && wctx.Err() == nil {
+			return err
+		}
 	case "get":
 		if err := need(1); err != nil {
 			return err
