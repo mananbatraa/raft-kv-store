@@ -41,6 +41,8 @@ type kvCluster struct {
 	ids     []string
 	maxRaft int
 	chunk   int // raft.Config.SnapshotChunkSize (0 = default)
+	// watchHistory and maxWatchers set kv.Config.WatchHistory/MaxWatchers.
+	watchHistory, maxWatchers int
 
 	mu      sync.Mutex
 	servers map[string]*kv.Server
@@ -104,6 +106,8 @@ func (c *kvCluster) start(id string) {
 			SnapshotChunkSize: c.chunk,
 		},
 		MaxRaftState: c.maxRaft,
+		WatchHistory: c.watchHistory,
+		MaxWatchers:  c.maxWatchers,
 	})
 	if err != nil {
 		c.t.Fatalf("start %s: %v", id, err)

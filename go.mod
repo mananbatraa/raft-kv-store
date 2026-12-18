@@ -4,7 +4,10 @@ go 1.24
 
 require github.com/anishathalye/porcupine v1.3.1
 
-require github.com/kylelemons/godebug v1.1.0 // indirect
+require (
+	github.com/google/btree v1.1.3 // indirect
+	github.com/kylelemons/godebug v1.1.0 // indirect
+)
 
 require (
 	github.com/beorn7/perks v1.0.1 // indirect

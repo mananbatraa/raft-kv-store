@@ -78,6 +78,12 @@ type Config struct {
 	MaxRaftState int
 	// MaxSessions bounds the duplicate-detection table.
 	MaxSessions int
+	// WatchHistory is how many recent change events the replica keeps for
+	// watchers (default DefaultWatchHistory). A watcher that falls further
+	// behind gets a *CompactedError.
+	WatchHistory int
+	// MaxWatchers bounds concurrent watchers (default DefaultMaxWatchers).
+	MaxWatchers int
 	Logger      *slog.Logger
 }
 
@@ -109,6 +115,11 @@ type Server struct {
 	appliedCh chan struct{} // closed and replaced whenever applied advances
 	waiters   map[uint64]*waiter
 	snapshots int
+
+	hist        *history
+	watchers    int
+	maxWatchers int
+	watchEvents uint64 // events delivered to watchers
 }
 
 // NewServer starts a replica.
@@ -132,7 +143,13 @@ func NewServer(cfg Config) (*Server, error) {
 		sm:        NewStateMachine(cfg.MaxSessions),
 		appliedCh: make(chan struct{}),
 		waiters:   make(map[uint64]*waiter),
+		hist:      newHistory(cfg.WatchHistory),
 	}
+	s.maxWatchers = cfg.MaxWatchers
+	if s.maxWatchers <= 0 {
+		s.maxWatchers = DefaultMaxWatchers
+	}
+	s.sm.onChange = s.hist.push
 	node, err := raft.NewNode(cfg.Raft)
 	if err != nil {
 		return nil, err
@@ -202,8 +219,26 @@ func (s *Server) Get(ctx context.Context, key string, mode ReadMode) (Result, er
 		v, ok := s.sm.Get(key)
 		return Result{Value: v, Found: ok, Index: s.applied}, nil
 	}
+	if _, err := s.readBarrier(ctx, mode); err != nil {
+		return Result{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.sm.Get(key)
+	return Result{Value: v, Found: ok, Index: s.applied}, nil
+}
+
+// readBarrier waits until local state is fresh enough for a read in mode
+// and returns the index it waited for. ReadStale returns the current
+// applied index without waiting; ReadLog, which only Get can route through
+// the log, is served as ReadIndex (equally linearizable).
+func (s *Server) readBarrier(ctx context.Context, mode ReadMode) (uint64, error) {
 	readIndex := s.node.ReadIndex
 	switch mode {
+	case ReadStale:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.applied, nil
 	case ReadLease:
 		readIndex = s.node.LeaseRead
 	case ReadFollower:
@@ -213,15 +248,12 @@ func (s *Server) Get(ctx context.Context, key string, mode ReadMode) (Result, er
 	}
 	index, err := readIndex(ctx)
 	if err != nil {
-		return Result{}, err
+		return 0, err
 	}
 	if err := s.waitApplied(ctx, index); err != nil {
-		return Result{}, err
+		return 0, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, ok := s.sm.Get(key)
-	return Result{Value: v, Found: ok, Index: s.applied}, nil
+	return index, nil
 }
 
 func (s *Server) waitApplied(ctx context.Context, index uint64) error {
@@ -250,6 +282,13 @@ type Stats struct {
 	Keys      int         `json:"keys"`
 	StateSize int         `json:"raft_state_bytes"`
 	Snapshots int         `json:"snapshots_taken"`
+	// Watchers is the number of open watches on this replica.
+	Watchers int `json:"watchers"`
+	// WatchEvents counts events delivered to watchers since boot.
+	WatchEvents uint64 `json:"watch_events"`
+	// WatchFloor is the highest index whose events may be missing from the
+	// watch history: watches can resume from WatchFloor+1.
+	WatchFloor uint64 `json:"watch_floor"`
 }
 
 // Stats returns a point-in-time view of the replica.
@@ -257,7 +296,8 @@ func (s *Server) Stats() Stats {
 	st := s.node.Status()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Stats{Raft: st, Applied: s.applied, Keys: s.sm.Len(), StateSize: s.storage.StateSize(), Snapshots: s.snapshots}
+	return Stats{Raft: st, Applied: s.applied, Keys: s.sm.Len(), StateSize: s.storage.StateSize(), Snapshots: s.snapshots,
+		Watchers: s.watchers, WatchEvents: s.watchEvents, WatchFloor: s.hist.floor}
 }
 
 func (s *Server) applyLoop() {
@@ -283,6 +323,7 @@ func (s *Server) apply(msg raft.ApplyMsg) {
 			// A corrupt snapshot from our own Raft layer is unrecoverable.
 			panic(fmt.Sprintf("kv: restore snapshot at %d: %v", msg.SnapshotIndex, err))
 		}
+		s.hist.reset(msg.SnapshotIndex)
 		s.advance(msg.SnapshotIndex)
 		// Writes waiting on indexes the snapshot covers lost their result;
 		// the client retries and duplicate detection answers it.
