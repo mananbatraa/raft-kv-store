@@ -238,13 +238,52 @@ partitions + drops + snapshots; transfers + partitions).
   one box (load generator caps ~40k), leader CPU/read −11%/−21%, p99
   −15%/−28%; 2 or 4 RPCs in flight per follower measured slower than 1.
 
+## Improvement run (Dec 18 2026, 1:20 PM MST): range scans + watch
+
+- `kv/statemachine.go`: keys also kept in a `google/btree` (degree 32)
+  next to the map (point reads/overwrites unchanged; new key 0.55 -> 1.25
+  µs); `Range(prefix, after, limit, maxBytes)` always returns >= 1 item so
+  paging progresses. Snapshot format unchanged (tree rebuilt on Restore).
+  `onChange` hook emits `Event{Type put|delete, Key, Value (full), Index}`
+  for put/append/successful CAS/delete of an existing key only.
+- `kv/watch.go`: per-node ring `history` (`Config.WatchHistory`, default
+  10k; `floor` = highest index whose events may be missing; reset to the
+  snapshot index on restore). `Server.Watch(WatchRequest{Prefix, From,
+  Mode})` -> `*Watcher` with pull-style `Next(ctx, limit)` returning events
+  and `through` (no per-watcher buffers). `*CompactedError` when From <=
+  floor or the watcher falls behind. `MaxWatchers` (default 1024,
+  `ErrTooManyWatchers`). `Server.Range` with any read mode (shared
+  `readBarrier`, which Get now uses too). Stats: watchers, watch_events,
+  watch_floor (+ metrics `raftkv_kv_watchers`, `_watch_events_total`,
+  `_watch_history_floor`).
+- HTTP: `GET /v1/keys` (prefix/after/limit<=10k/consistency, ~2 MiB pages),
+  `GET /v1/watch` SSE (`id:` = log index, `put`/`delete`/`progress`/`error`
+  events, Last-Event-ID, progress every `WatchProgressInterval` = 5s; 410
+  compacted with `compacted_index`, 429 at the limit). Watch route is not
+  instrumented by the HTTP latency observer. `statusWriter.Unwrap` for
+  `http.ResponseController`. kvnode: `KV_WATCH_HISTORY`, `KV_MAX_WATCHERS`;
+  `BaseContext` cancelled before `Shutdown` so streams end promptly.
+- Client: `ListPage`, `List` (index of first page), `Watch` (channel +
+  `Err`; resumes on the next endpoint from the last id/progress + 1;
+  `ErrCompacted`). kvctl `list`, `watch` (`-limit`, `-from`).
+- Tests: kv unit (events, range, B-tree vs model, ring), kv cluster (same
+  events on all replicas, resume elsewhere, compaction, snapshot-install
+  floor, list+watch convergence under 3 writers, limit, stop), server e2e
+  (list paging, SSE wire format, Last-Event-ID, 410/429, client watch
+  survives the serving node's death). Smoke test lists + watches on a
+  follower with curl (ran locally against docker compose: passes).
+  158 top-level tests (was 140), all passing with -race; lint 0 issues.
+
 ## Possible future work
 
 1. Spool incoming snapshot chunks to disk (only matters with a streaming
    state machine).
 2. `KV_MAX_CLOCK_DRIFT` env var for kvnode.
-3. Grafana panel for follower reads / forwarding batch ratio; let the Go
-   client prefer a nearby node for follower reads (zone-aware routing).
+3. Grafana panel for follower reads / forwarding batch ratio and watchers;
+   let the Go client prefer a nearby node for follower reads and watches
+   (zone-aware routing).
+4. Watch: optional `prev_value` in events; persist/replay a longer history
+   across restarts; MVCC so a multi-page list is one snapshot.
 
 ## Notes for the next session
 

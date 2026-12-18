@@ -10,7 +10,9 @@ check-quorum, log replication with fast conflict backtracking, a
 opt-in **leader leases** (reads with no quorum round trip, about 2x read
 throughput), **linearizable follower reads** (any node serves the read
 after asking the leader for a read index, batched per follower),
-and **Prometheus metrics** with alert rules and a provisioned **Grafana
+**ordered prefix scans and resumable watch streams** (list a prefix, then
+follow its changes over server-sent events from any node, resuming on
+another node by log index), and **Prometheus metrics** with alert rules and a provisioned **Grafana
 dashboard**.
 It is tested against a fault-injecting simulated network, and every
 concurrent history is checked for **linearizability with
@@ -25,6 +27,11 @@ hello
 $ docker compose stop n2            # stop the leader; it hands off first
 $ go run ./cmd/kvctl append greeting ", world"
 hello, world
+$ go run ./cmd/kvctl list                                # keys in order
+greeting	hello, world
+$ go run ./cmd/kvctl watch users/ &                      # follow a prefix
+$ go run ./cmd/kvctl put users/1 ada
+1042	put	users/1	ada
 $ go run ./cmd/kvctl transfer-leader n3                 # move leadership
 $ docker compose --profile join up -d n4                # a spare server
 $ go run ./cmd/kvctl add-member n4 http://n4:8080       # grow to 4 voters
@@ -43,7 +50,8 @@ $ go run ./cmd/kvctl remove-member n1                   # shrink again
 | Leadership transfer | **TimeoutNow** (thesis §3.10): the leader stops taking writes, catches the target up and tells it to campaign at once; abandoned after an election timeout. Used by `POST /v1/leader/transfer` / `kvctl transfer-leader`, on `SIGTERM` (graceful shutdown) and when a leader removes itself |
 | Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI; provisioned **Grafana dashboard** (24 panels); a test checks every dashboard and alert query against the series a node really exports |
 | Reads | **ReadIndex** (linearizable, no log write), **leader-lease reads** (linearizable under a clock-drift bound, no network round trip while the lease holds, falls back to ReadIndex), **follower reads** (linearizable on any node: one forwarded ReadIndex RPC per batch of concurrent reads, optionally answered from the leader's lease), log reads (linearizable, slower), stale local reads (fast, any node, may be stale) |
-| KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent) |
+| KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent); keys kept in a B-tree index for **ordered prefix scans** with cursor paging and a byte budget per page |
+| Watch | `GET /v1/watch` streams changes to a prefix as **server-sent events** whose ids are Raft log indexes, so every node reports the same events with the same ids and a client **resumes on any node** (`?from=` or a browser `EventSource`'s `Last-Event-ID`). Bounded per-node history (no per-watcher buffers), progress events as keep-alives and resume points, `410 Gone` when a watcher fell behind the history or the node installed a snapshot; Go client watch that fails over between nodes with no lost or repeated events |
 | Exactly-once writes | Client ID + sequence number dedup table, replicated and included in snapshots, deterministic bounded eviction |
 | API | JSON over HTTP; followers answer `421` with the leader's address; Go client follows hints and retries safely |
 | Testing | Simulated network (partitions, drops, delays, reordering, black holes, crashes), seeded and replayable; porcupine linearizability checker, including under **membership churn** and **leadership transfers**; WAL fuzz test; race detector in CI; docker-compose smoke test with leader failover, adding/removing a server, leadership transfer and metrics |
@@ -111,14 +119,14 @@ no disk write.
 | Path | Responsibility |
 |------|----------------|
 | `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries), `snapshot.go` (chunked InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `lease.go` (leader leases), `followerread.go` (forwarded ReadIndex, batching), `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
-| `kv/` | Replicated state machine (`statemachine.go`) and the server that drives it through Raft (`server.go`) |
+| `kv/` | Replicated state machine (`statemachine.go`, with the B-tree key index), the server that drives it through Raft (`server.go`), range scans and the watch history (`watch.go`) |
 | `simnet/` | In-process fault-injecting network used by the tests |
 | `internal/lincheck/` | Porcupine model and history recorder |
 | `internal/metrics/` | Prometheus registry, scrape-time state collector, timing decorators for Storage and Transport |
 | `deploy/prometheus/` | Scrape config, alert rules and `promtool` rule tests |
 | `transport/httpraft/` | Raft RPCs over HTTP (gob bodies) |
-| `server/` | Client-facing JSON HTTP API |
-| `client/` | Go client with leader discovery, retries and idempotent writes |
+| `server/` | Client-facing JSON HTTP API, SSE watch streams (`watch.go`) |
+| `client/` | Go client with leader discovery, retries and idempotent writes; list and failover-aware watch (`watch.go`) |
 | `cmd/kvnode`, `cmd/kvctl`, `cmd/kvbench` | Server, CLI, load generator |
 
 ## Running
@@ -185,6 +193,8 @@ are ignored on restart (addresses in `-peers` are still used to reach peers).
 | `POST /v1/kv/{key...}` | `{"op":"append","value":"..."}` | `200` with the new value |
 | `POST /v1/kv/{key...}` | `{"op":"cas","expected":"old","value":"new"}` or `{"op":"cas","expect_absent":true,"value":"new"}` | `200 {"swapped":true\|false, "value": current}` |
 | `DELETE /v1/kv/{key...}` | | `200 {"found": existed}` |
+| `GET /v1/keys?prefix=&after=&limit=&consistency=` | | `200 {"items":[{"key","value"}],"more":bool,"index"}` in key order; page with `after=<last key>`; `limit` 1–10,000 (default 1,000), pages also stop at ~2 MiB |
+| `GET /v1/watch?prefix=&from=&consistency=` | | `text/event-stream` of `put` / `delete` / `progress` events (see [Watching keys](#watching-keys)) |
 | `GET /v1/members` | | `{"members":[{"id","addr"}],"leader_id"}` |
 | `POST /v1/members` | `{"id":"n4","addr":"http://n4:8080"}` | `200` once the server has caught up and the change has committed |
 | `DELETE /v1/members/{id}` | | `200` once committed (removing the leader makes it step down and hand off) |
@@ -204,7 +214,52 @@ Errors: `421` not leader (body has `leader_id` and `leader_addr`), `503`
 leadership lost mid-request or being transferred (safe to retry), `504` no
 quorum in time, `409` another membership change is in progress or a
 leadership transfer did not complete (retry), `400` invalid membership
-change or transfer target.
+change or transfer target, `410` a watch asked for events the node no longer
+keeps, `429` the node is at its watcher limit.
+
+### Watching keys
+
+```
+$ curl -N 'localhost:8082/v1/watch?prefix=users/&consistency=follower'
+id: 1041
+event: progress
+data: {"index":1041}
+
+id: 1042
+event: put
+data: {"type":"put","key":"users/1","value":"ada","index":1042}
+
+id: 1043
+event: delete
+data: {"type":"delete","key":"users/1","index":1043}
+```
+
+- **Every id is a Raft log index.** All replicas apply the same log, so a
+  change has the same index on every node: a client that loses its node
+  reconnects to any other with `?from=<last id + 1>` (a browser
+  `EventSource` does this by itself with `Last-Event-ID`). `progress`
+  events say "everything through this index has been sent"; they open the
+  stream, follow each batch, and keep idle streams alive every 5 s, so a
+  client watching a quiet prefix still has a recent resume point.
+- **List, then watch.** To mirror a prefix, `GET /v1/keys` (paging if
+  needed) and watch from the first page's `index + 1`. Pages may be read at
+  different indexes, but events carry the key's full value, not a delta,
+  so replaying them over the listing converges to the store's exact state
+  (`TestListThenWatchConverges` checks this under concurrent writers).
+  `?from=` omitted starts "now", read with `consistency` (default
+  `index`; `follower` lets any node start the stream).
+- **Bounded memory.** Each node keeps the last `KV_WATCH_HISTORY` change
+  events (default 10,000) in a ring buffer; watchers read straight from it,
+  with no per-watcher queue. A watcher that falls further behind, or asks
+  for an index the node no longer has (including everything before a
+  snapshot it installed), gets `410 Gone` / an `error` event with
+  `compacted_index`: list again and watch from there. The Go client
+  surfaces this as `client.ErrCompacted`.
+- Watches are served by any node from its applied state, so events are
+  committed and never rolled back; a follower's stream may trail the
+  leader's by its apply lag. Puts, appends and successful CAS are `put`
+  events with the new value; deleting an existing key is a `delete`; reads,
+  failed CAS, deletes of missing keys and duplicate retries produce none.
 
 ### Configuration (environment, flags override)
 
@@ -221,6 +276,8 @@ change or transfer target.
 | `KV_REQUEST_TIMEOUT` | `3s` | per-client-request timeout |
 | `KV_MAX_RAFT_STATE` | `8388608` | snapshot when the write-ahead log exceeds this many bytes (0 = never) |
 | `KV_SNAPSHOT_CHUNK_SIZE` | `1048576` | max snapshot bytes per InstallSnapshot RPC when catching up a follower |
+| `KV_WATCH_HISTORY` | `10000` | change events each node keeps for watchers to resume from |
+| `KV_MAX_WATCHERS` | `1024` | concurrent watch streams per node (more get `429`) |
 | `KV_READ_MODE` | `index` | default read consistency: `index`, `lease`, `follower`, `follower-lease`, `log` or `stale` |
 | `KV_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 
@@ -320,6 +377,26 @@ check group commit (1,280 concurrent proposals took 2 fsyncs in one run).
 
 The test harness checks, on every applied entry, that no two nodes ever apply
 different commands at the same index and that each node applies in order.
+
+**Range and watch tests.** `kv/watch_unit_test.go` checks which commands
+produce events (and that failed CAS, missing deletes and duplicate retries
+do not), range paging with prefixes, cursors, limits and the byte budget,
+the B-tree index against a sorted model through 3,000 random operations and
+a snapshot restore, and the history ring's eviction and floor.
+`kv/watch_test.go` runs clusters: watches on all three replicas report the
+identical event sequence; a watch stopped part-way resumes on another node
+with no gap or duplicate; a watcher that falls behind an 8-event history,
+or a follower that caught up through `InstallSnapshot`, gets a
+`CompactedError` and recovers by list + watch; **list in 4-key pages from a
+follower while three writers hammer the prefix, watch from the first page's
+index, and the mirror must equal the store**; watcher limits; and a blocked
+watcher returning on shutdown. `server/watch_e2e_test.go` checks the SSE
+wire format (ids equal indexes, progress keep-alives, `Last-Event-ID`),
+`410`/`429` and bad parameters, paging through the Go client, and a Go
+client watch that **survives the death of the node streaming it**: 40
+sequential writes, the serving node stopped half-way, every value seen
+exactly once and in order. The docker smoke test lists and watches on a
+follower with `curl`.
 
 **Linearizability tests** (`kv/cluster_test.go`) run 5–7 concurrent clients
 doing random `get`/`put`/`append`/`delete` on a few hot keys while a
@@ -431,6 +508,19 @@ three nodes, most requests opened a new TCP connection. The client now has
 its own transport (256 idle per host); follower-read throughput with 128
 clients went from 13,100–13,900 to 25,700 ops/s, while leader-only modes
 barely moved (`index` 27,300 to 28,900).
+
+**Key index cost.** Keeping keys in a B-tree (degree 32) next to the
+hash map costs only inserts and deletes of keys; point reads and overwrites
+stay on the map. State machine only, 1M operations, same machine:
+
+| Operation | Map only (before) | Map + B-tree |
+|---|---|---|
+| put of a new key | 0.55 µs | 1.25 µs |
+| overwrite of an existing key | 0.26 µs | 0.27 µs |
+| range of 100 keys out of 100,000 | (not possible) | 10 µs |
+
+The extra 0.7 µs per new key is under 1% of a replicated write (about
+120 µs at 8,440 writes/s).
 
 **Failover with and without leadership transfer** (docker-compose cluster,
 300 ms election timeout; time from the stop/kill command until another node
@@ -544,12 +634,25 @@ leader's first heartbeat.
   or acknowledge entries, so it panics (as etcd does) rather than continuing.
 - **HTTP + gob for peer RPCs.** No code generation, binary-safe, and one
   listener per node for both the client API and Raft.
+- **Watch ids are log indexes, history is a bounded ring.** Using the Raft
+  index as the event id makes streams comparable across replicas, which is
+  what lets a client fail over mid-stream; it costs nothing because every
+  replica applies the same log. A ring buffer shared by all watchers (rather
+  than a channel per watcher) keeps memory fixed no matter how slow a
+  consumer is: a laggard is told it fell behind (`410`) instead of growing
+  a queue, the same trade-off etcd and Kubernetes make with compaction.
+  Progress events double as keep-alives and as resume points for quiet
+  prefixes. The history is not in snapshots: a node that installs one says
+  so rather than inventing events.
 - **Simulated network over mocks.** Faults are injected below a real
   `raft.Transport` with gob round-trips, so tests exercise the same code paths
   as production, and a seed reproduces the fault schedule.
 
 ## Limitations and roadmap
 
+- Range scans read each page at its own index (no MVCC), and the watch
+  history lives in memory: after a restart a node can only resume watches
+  from what it replays out of its log since the last snapshot.
 - Chunks of a snapshot are buffered in memory on the follower before
   install; very large state would want to spool them to disk.
 - The WAL is one file rewritten at each snapshot rather than segments.
