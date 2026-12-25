@@ -274,6 +274,18 @@ partitions + drops + snapshots; transfers + partitions).
   follower with curl (ran locally against docker compose: passes).
   158 top-level tests (was 140), all passing with -race; lint 0 issues.
 
+## WAL fixes from deterministic simulation (Dec 25)
+
+- `NewFileStorage` fsyncs the replayed log and the data directory. Before, a
+  power failure before the first snapshot could remove the whole WAL (term,
+  vote and log), and records left in the page cache by a killed process were
+  taken for durable.
+- An unreadable record is a torn write if no intact record follows it
+  (`tornFrom`), else `ErrCorrupt`. Before, zeros in place of the last record
+  made the node refuse to start, and a damaged length that pointed past the
+  end of the file silently dropped the intact records after it.
+- 159 top-level tests, all passing with -race; lint 0 issues.
+
 ## Possible future work
 
 1. Spool incoming snapshot chunks to disk (only matters with a streaming

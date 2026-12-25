@@ -2,6 +2,7 @@ package raft
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -27,8 +28,11 @@ import (
 //
 // Replaying an entry with index i truncates the log after i-1 first, so a
 // follower replacing a conflicting suffix simply appends the new entries.
-// A record cut short at the end of the file (a torn write from a crash) is
-// discarded on open; a bad checksum anywhere else is reported as corruption.
+// Every write is synced before the next one starts, so a write that a crash has
+// torn is the last thing in the file. It can be cut short, and after a power
+// failure any of its sectors can read as zeros, including the one with the
+// header. An unreadable record is therefore discarded on open if no intact
+// record follows it, and reported as corruption otherwise.
 //
 // Taking a snapshot rewrites the log: the new snapshot is written atomically
 // to "snapshot", then a fresh log with a base record, the hard state and the
@@ -71,7 +75,9 @@ type FileStorage struct {
 }
 
 // NewFileStorage opens (creating if needed) a storage directory and replays
-// its write-ahead log.
+// its write-ahead log. What it has read is durable when it returns: a process
+// that died between a write and its fsync leaves records that are in the page
+// cache only, and the node is about to act on them.
 func NewFileStorage(dir string) (*FileStorage, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
@@ -114,6 +120,16 @@ func NewFileStorage(dir string) (*FileStorage, error) {
 			_ = f.Close()
 			return nil, err
 		}
+	} else if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("fsync wal: %w", err)
+	}
+	// Without this a power failure could take away the name of a new log, and
+	// with it everything written until the first snapshot renames another one
+	// into place.
+	if err := syncDir(dir); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	return fs, nil
 }
@@ -283,7 +299,7 @@ func encodeEntries(entries []Entry) []byte {
 
 // replayWAL reads every record and rebuilds the hard state and log. It
 // returns the offset just past the last complete record.
-func replayWAL(r io.Reader) (HardState, []Entry, int64, error) {
+func replayWAL(r io.ReadSeeker) (HardState, []Entry, int64, error) {
 	var (
 		hs      HardState
 		log     []Entry
@@ -301,23 +317,24 @@ func replayWAL(r io.Reader) (HardState, []Entry, int64, error) {
 		}
 		n := binary.LittleEndian.Uint32(header[0:4])
 		sum := binary.LittleEndian.Uint32(header[4:8])
+		var damage string
+		var payload []byte
 		if n == 0 || n > maxRecordSize {
-			// A torn write can leave garbage in the length; anything after
-			// it is unreadable, so treat it as the tail if nothing follows.
-			if _, err := br.Peek(1); err != nil {
+			damage = fmt.Sprintf("bad record length %d", n)
+		} else if payload = readUpTo(br, int(n)); len(payload) < int(n) {
+			damage = fmt.Sprintf("record of %d bytes cut short", n)
+		} else if crc32.Checksum(payload, crcTable) != sum {
+			damage = "checksum mismatch"
+		}
+		if damage != "" {
+			torn, err := tornFrom(r, offset)
+			if err != nil {
+				return hs, nil, 0, err
+			}
+			if torn {
 				return hs, log, offset, nil
 			}
-			return hs, nil, 0, corrupt("bad record length %d", n)
-		}
-		payload := make([]byte, n)
-		if _, err := io.ReadFull(br, payload); err != nil {
-			return hs, log, offset, nil // torn record at the tail
-		}
-		if crc32.Checksum(payload, crcTable) != sum {
-			if _, err := br.Peek(1); err != nil {
-				return hs, log, offset, nil // torn record at the tail
-			}
-			return hs, nil, 0, corrupt("checksum mismatch")
+			return hs, nil, 0, corrupt("%s", damage)
 		}
 		var err error
 		hs, log, err = applyRecord(hs, log, payload)
@@ -326,6 +343,38 @@ func replayWAL(r io.Reader) (HardState, []Entry, int64, error) {
 		}
 		offset += int64(recordHeaderSize) + int64(n)
 	}
+}
+
+// readUpTo reads n bytes, or fewer if the input ends before. It does not trust
+// n, which can come from a damaged header, with an allocation.
+func readUpTo(r io.Reader, n int) []byte {
+	var b bytes.Buffer
+	_, _ = io.CopyN(&b, r, int64(n)) // a read error looks like the end; tornFrom reads again and reports it
+	return b.Bytes()
+}
+
+// tornFrom reports whether the unreadable record at offset is a torn write,
+// which nothing can follow, rather than damage to a record that was durable:
+// then the ones after it are still intact.
+func tornFrom(r io.ReadSeeker, offset int64) (bool, error) {
+	if _, err := r.Seek(offset, io.SeekStart); err != nil {
+		return false, fmt.Errorf("seek wal: %w", err)
+	}
+	rest, err := io.ReadAll(r)
+	if err != nil {
+		return false, fmt.Errorf("read wal: %w", err)
+	}
+	for i := 1; len(rest)-i > recordHeaderSize; i++ {
+		n := uint64(binary.LittleEndian.Uint32(rest[i:]))
+		payload := rest[i+recordHeaderSize:]
+		if n == 0 || n > uint64(len(payload)) {
+			continue
+		}
+		if crc32.Checksum(payload[:n], crcTable) == binary.LittleEndian.Uint32(rest[i+4:]) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func applyRecord(hs HardState, log []Entry, p []byte) (HardState, []Entry, error) {
@@ -450,6 +499,11 @@ func writeFileAtomic(dir, name string, data []byte) error {
 		cleanup()
 		return fmt.Errorf("rename %s: %w", name, err)
 	}
+	return syncDir(dir)
+}
+
+// syncDir makes the names in dir durable.
+func syncDir(dir string) error {
 	d, err := os.Open(dir) // #nosec G304 -- the storage's own directory
 	if err != nil {
 		return fmt.Errorf("open dir: %w", err)
