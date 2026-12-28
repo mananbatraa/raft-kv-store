@@ -186,6 +186,67 @@ func TestFileStorageCorruptionDetected(t *testing.T) {
 	}
 }
 
+// What a power failure can leave where the last record was being written, and
+// what is damage. Found by deterministic simulation: a sector that never got
+// to the disk reads as zeros, and with the header in it the node refused to
+// start.
+func TestFileStorageUnreadableRecord(t *testing.T) {
+	good := bytes.Join([][]byte{
+		encodeBase(Entry{}), encodeHardState(HardState{Term: 1, VotedFor: "a"}), encodeEntries(ents(1, 1, 3)),
+	}, nil)
+	last := encodeEntries(ents(1, 4, 60))
+	zeroed := func(from, to int) []byte {
+		b := bytes.Clone(last)
+		clear(b[from:to])
+		return b
+	}
+	for _, tt := range []struct {
+		name string
+		tail []byte
+		torn bool
+	}{
+		{"nothing", nil, true},
+		{"part of a header", last[:5], true},
+		{"header only", last[:recordHeaderSize], true},
+		{"cut short", last[:len(last)-1], true},
+		{"all zeros", make([]byte, len(last)), true},
+		{"beginning is zeros", zeroed(0, 512), true},
+		{"part of the header is zeros", zeroed(0, 3), true},
+		{"middle is zeros", zeroed(512, 1024), true},
+		{"end is zeros", zeroed(len(last)-100, len(last)), true},
+		{"zeros before a record", append(make([]byte, 30), last...), false},
+		{"wrong length before a record", append([]byte{0xff, 0xff, 0xff, 0, 1, 2, 3, 4, 5}, last...), false},
+		{"wrong checksum before a record", append(zeroed(512, 1024), encodeHardState(HardState{Term: 2})...), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, walFile)
+			if err := os.WriteFile(path, append(bytes.Clone(good), tt.tail...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fs, err := NewFileStorage(dir)
+			if !tt.torn {
+				if !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("err = %v, want ErrCorrupt", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fs.Close()
+			hs, es, _, _ := fs.Load()
+			if hs != (HardState{Term: 1, VotedFor: "a"}) || len(es) != 4 {
+				t.Fatalf("loaded %+v and %d entries", hs, len(es))
+			}
+			// The rest is gone, so new records are readable.
+			if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, good) {
+				t.Fatalf("the log has %d bytes, want %d (%v)", len(b), len(good), err)
+			}
+		})
+	}
+}
+
 func TestFileStorageErrors(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {

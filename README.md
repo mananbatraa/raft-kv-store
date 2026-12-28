@@ -375,6 +375,14 @@ byte mid-file (must be reported, not silently truncated), fuzz the WAL
 decoder (`FuzzReplayWAL`), reconcile a snapshot newer than the log, and
 check group commit (1,280 concurrent proposals took 2 fsyncs in one run).
 
+**Deterministic simulation.** The unchanged code of the nodes and the client
+also runs inside
+[deterministic-sim-tester](https://github.com/mananbatraa/deterministic-sim-tester),
+which crashes nodes, cuts power, delays disks and splits the network from a
+seed. It found three ways in which a power failure could hurt the WAL (a new
+log whose directory was never fsynced, replayed records that were only in the
+page cache, and a torn write that reads as zeros), all fixed with tests.
+
 The test harness checks, on every applied entry, that no two nodes ever apply
 different commands at the same index and that each node applies in order.
 
@@ -610,8 +618,10 @@ leader's first heartbeat.
   order the log changed, without holding the node mutex during fsync.
 - **One WAL file, rewritten on snapshot.** Segmenting would avoid rewriting
   the retained suffix, but snapshots already bound the log, and a single
-  file keeps recovery simple: replay records, truncate a torn tail, refuse a
-  bad checksum anywhere else.
+  file keeps recovery simple: replay records and truncate an unreadable
+  tail. A tail is only what nothing intact follows; anything else is reported
+  as corruption. Opening fsyncs the log and its directory before the node acts
+  on what it has read.
 - **Single-server membership changes, not joint consensus.** Adding or
   removing one server at a time keeps every old and new majority
   overlapping, so the configuration can switch as soon as the entry is
