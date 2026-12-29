@@ -136,7 +136,7 @@ func TestParseReadMode(t *testing.T) {
 }
 
 func TestOpKindString(t *testing.T) {
-	for k, want := range map[OpKind]string{OpGet: "get", OpPut: "put", OpAppend: "append", OpDelete: "delete", OpCAS: "cas", 42: "op(42)"} {
+	for k, want := range map[OpKind]string{OpGet: "get", OpPut: "put", OpAppend: "append", OpDelete: "delete", OpCAS: "cas", OpTxn: "txn", 42: "op(42)"} {
 		if k.String() != want {
 			t.Fatalf("%d.String() = %q", k, k.String())
 		}

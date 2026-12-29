@@ -25,6 +25,9 @@ const (
 // Value is the key's full value after the change (empty for a delete), not
 // a delta, so a client that applies events on top of a list taken at or
 // after an earlier index still ends in the right state.
+//
+// A transaction produces one event per key it changed, all with its index
+// and always delivered next to each other.
 type Event struct {
 	Type  EventType `json:"type"`
 	Key   string    `json:"key"`
@@ -97,9 +100,12 @@ func (h *history) reset(index uint64) {
 	h.floor = max(h.floor, index)
 }
 
-// collect returns up to limit events with from <= index <= through whose
+// collect returns about limit events with from <= index <= through whose
 // key starts with prefix, and the index up to which the scan is complete
-// (through, or the last event returned when the limit cut it short).
+// (through, or the last event returned when the limit cut it short). It
+// never splits the events of one index: a transaction can have several, and
+// the caller resumes from the next index. So it may exceed limit by up to
+// one transaction's events.
 func (h *history) collect(from, through uint64, prefix string, limit int) ([]Event, uint64) {
 	i := sort.Search(h.n, func(i int) bool { return h.at(i).Index >= from })
 	var out []Event
@@ -111,10 +117,10 @@ func (h *history) collect(from, through uint64, prefix string, limit int) ([]Eve
 		if !strings.HasPrefix(e.Key, prefix) {
 			continue
 		}
-		out = append(out, *e)
-		if len(out) == limit {
-			return out, e.Index
+		if limit > 0 && len(out) >= limit && e.Index != out[len(out)-1].Index {
+			return out, out[len(out)-1].Index
 		}
+		out = append(out, *e)
 	}
 	return out, through
 }
@@ -172,7 +178,8 @@ func (w *Watcher) Start() uint64 { return w.next }
 
 // Next blocks until the replica has applied an entry at or after the
 // watcher's position, then returns up to limit matching events (limit <= 0
-// means no limit) and the index through which the watcher is now complete:
+// means no limit; a transaction's events are never split, so a batch may
+// run over by one transaction) and the index through which the watcher is now complete:
 // a client that has seen this batch resumes from through+1. The batch is
 // empty when the new entries touched no watched key; through still moves,
 // which lets a caller report progress so that a resumed watch does not fall

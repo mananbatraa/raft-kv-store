@@ -23,6 +23,7 @@ const (
 	OpAppend
 	OpDelete
 	OpCAS
+	OpTxn
 )
 
 func (k OpKind) String() string {
@@ -37,6 +38,8 @@ func (k OpKind) String() string {
 		return "delete"
 	case OpCAS:
 		return "cas"
+	case OpTxn:
+		return "txn"
 	default:
 		return fmt.Sprintf("op(%d)", k)
 	}
@@ -57,6 +60,9 @@ type Command struct {
 	ExpectAbsent bool   `json:"ea,omitempty"`
 	ClientID     string `json:"c,omitempty"`
 	Seq          uint64 `json:"s,omitempty"`
+	// Txn is the transaction of an OpTxn; the key and value fields are
+	// unused then.
+	Txn *Txn `json:"t,omitempty"`
 }
 
 // Result is the outcome of applying a Command.
@@ -71,6 +77,9 @@ type Result struct {
 	Swapped bool `json:"swapped,omitempty"`
 	// Index is the log index at which the command was applied.
 	Index uint64 `json:"index"`
+	// Txn is the outcome of an OpTxn. It is shared with the session table:
+	// do not modify it.
+	Txn *TxnResult `json:"txn,omitempty"`
 }
 
 // EncodeCommand serialises a command for the Raft log.
@@ -136,15 +145,27 @@ func (s *StateMachine) Apply(index uint64, cmd Command) Result {
 			return sess.Result
 		}
 	}
-	res := s.execute(cmd)
+	var res Result
+	var events []Event
+	if cmd.Kind == OpTxn && cmd.Txn != nil {
+		var tr TxnResult
+		tr, events = s.executeTxn(cmd.Txn)
+		res.Txn = &tr
+	} else {
+		res = s.execute(cmd)
+		if ev, ok := changeOf(cmd, res); ok {
+			events = []Event{ev}
+		}
+	}
 	res.Index = index
 	if s.onChange != nil {
-		if ev, ok := changeOf(cmd, res); ok {
+		for _, ev := range events {
 			ev.Index = index
 			s.onChange(ev)
 		}
 	}
-	if cmd.ClientID != "" && cmd.Kind != OpGet {
+	readOnly := cmd.Kind == OpGet || (cmd.Kind == OpTxn && cmd.Txn != nil && cmd.Txn.ReadOnly())
+	if cmd.ClientID != "" && !readOnly {
 		s.sessions[cmd.ClientID] = session{Seq: cmd.Seq, Result: res, LastIndex: index}
 		s.evictSessions()
 	}
@@ -164,10 +185,7 @@ func (s *StateMachine) execute(cmd Command) Result {
 		s.set(cmd.Key, v, exists)
 		return Result{Value: v, Found: true}
 	case OpDelete:
-		if exists {
-			delete(s.data, cmd.Key)
-			s.keys.Delete(cmd.Key)
-		}
+		s.remove(cmd.Key)
 		return Result{Value: cur, Found: exists}
 	case OpCAS:
 		match := (cmd.ExpectAbsent && !exists) || (!cmd.ExpectAbsent && exists && cur == cmd.Expected)
@@ -190,7 +208,15 @@ func (s *StateMachine) set(key, value string, existed bool) {
 	}
 }
 
-// changeOf returns the watch event for a command that changed state: puts,
+// remove deletes key if it is present.
+func (s *StateMachine) remove(key string) {
+	if _, ok := s.data[key]; ok {
+		delete(s.data, key)
+		s.keys.Delete(key)
+	}
+}
+
+// changeOf returns the watch event for a single-key command that changed state: puts,
 // appends and successful CAS report the key's new value, deletes of an
 // existing key report its removal. Reads, failed CAS and deletes of a
 // missing key change nothing and produce no event.
