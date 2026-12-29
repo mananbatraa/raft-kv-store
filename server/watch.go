@@ -79,7 +79,11 @@ func (a *API) handleList(w http.ResponseWriter, r *http.Request, ws Watchable) {
 //	event: error          (the stream ends after it)
 //	data: {"error":"compacted","compacted_index":90}
 //
-// The id of every event is a log index, so a client resumes on any node
+// A transaction that changed several keys sends one event per key, all with
+// the same index; only the last one has an id, so that a client cut off in
+// the middle resumes at the whole transaction rather than after it.
+//
+// Every id is a log index, so a client resumes on any node
 // with ?from=<last id>+1, and a browser EventSource resumes by itself
 // through the Last-Event-ID header. The first event is a progress event at
 // the watch's start - 1.
@@ -138,8 +142,12 @@ func (a *API) handleWatch(w http.ResponseWriter, r *http.Request, ws Watchable) 
 		switch {
 		case err == nil:
 			through = upTo
-			for _, e := range events {
-				if werr = writeSSE(w, e.Index, string(e.Type), e); werr != nil {
+			for i, e := range events {
+				id := e.Index
+				if i+1 < len(events) && events[i+1].Index == e.Index {
+					id = 0 // more of this transaction to come: not a resume point yet
+				}
+				if werr = writeSSE(w, id, string(e.Type), e); werr != nil {
 					break
 				}
 			}

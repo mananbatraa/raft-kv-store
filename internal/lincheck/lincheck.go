@@ -127,7 +127,25 @@ func (r *Recorder) Record(client int, in Input, out Output, call, ret int64) {
 // possibly taking effect at any point after its call. Reads with unknown
 // outcomes carry no information and should simply not be recorded.
 func (r *Recorder) RecordUnknown(client int, in Input, call int64) {
-	r.Record(client, in, Output{Unknown: true}, call, math.MaxInt64)
+	r.Record(client, in, Output{Unknown: true}, call, Never)
+}
+
+// Never is the return time of an operation whose outcome is unknown.
+const Never = math.MaxInt64
+
+// RecordTxn adds a multi-key operation. A history holds either these or
+// single-key operations, not both.
+func (r *Recorder) RecordTxn(client int, in TxnInput, out TxnOutput, call, ret int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ops = append(r.ops, porcupine.Operation{ClientId: client, Input: in, Output: out, Call: call, Return: ret})
+}
+
+// CheckTxns verifies a history of multi-key operations.
+func (r *Recorder) CheckTxns(timeout time.Duration) porcupine.CheckResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return porcupine.CheckOperationsTimeout(TxnModel, r.ops, timeout)
 }
 
 // Len is the number of recorded operations.

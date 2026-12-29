@@ -5,6 +5,7 @@
 //	kvctl append <key> <value>
 //	kvctl delete <key>
 //	kvctl cas <key> <expected|-> <new>     ("-" means "key must not exist")
+//	kvctl txn [json]                       (atomic transaction; JSON from stdin if omitted)
 //	kvctl [-limit n] list [prefix]     (keys in order; "key<TAB>value" per line)
 //	kvctl [-from index] watch [prefix] (stream changes until interrupted)
 //	kvctl status
@@ -16,8 +17,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,6 +28,7 @@ import (
 	"time"
 
 	"github.com/mananbatraa/raft-kv-store/client"
+	"github.com/mananbatraa/raft-kv-store/kv"
 	"github.com/mananbatraa/raft-kv-store/server"
 )
 
@@ -170,6 +174,27 @@ func run(args []string) error {
 			return fmt.Errorf("cas failed; current value %q", v)
 		}
 		fmt.Println("OK")
+	case "txn":
+		if len(rest) > 2 {
+			return fmt.Errorf("txn takes at most 1 argument")
+		}
+		var in io.Reader = os.Stdin
+		if len(rest) == 2 {
+			in = strings.NewReader(rest[1])
+		}
+		var txn kv.Txn
+		dec := json.NewDecoder(in)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&txn); err != nil {
+			return fmt.Errorf("transaction JSON: %w", err)
+		}
+		resp, err := c.Txn(ctx, txn, client.Consistency(*consistency))
+		if err != nil {
+			return err
+		}
+		out := json.NewEncoder(os.Stdout)
+		out.SetIndent("", "  ")
+		return out.Encode(resp)
 	case "status":
 		for _, ep := range eps {
 			st, err := c.Status(ctx, ep)

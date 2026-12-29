@@ -112,7 +112,8 @@ type Watch struct {
 	events chan kv.Event
 	done   chan struct{}
 	err    error
-	next   uint64 // first index not yet seen
+	next   uint64 // first index not yet seen in full
+	seen   int    // events of index next already delivered (part of a transaction)
 }
 
 // Events delivers changes in log order.
@@ -197,7 +198,8 @@ func (w *Watch) stream(ctx context.Context, c *Client, endpoint, prefix string, 
 		return false, fmt.Errorf("%s: %s", resp.Status, er.Error)
 	}
 	progressed := false
-	err = readSSE(resp.Body, func(event string, data []byte) error {
+	skip := w.seen // the new stream starts index next over
+	err = readSSE(resp.Body, func(event string, complete bool, data []byte) error {
 		switch event {
 		case "put", "delete":
 			var e kv.Event
@@ -207,19 +209,32 @@ func (w *Watch) stream(ctx context.Context, c *Client, endpoint, prefix string, 
 			if e.Index < w.next { // never repeat an event
 				return nil
 			}
+			if skip > 0 && e.Index == w.next {
+				skip--
+				return nil
+			}
 			select {
 			case w.events <- e:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			w.next = e.Index + 1
+			switch {
+			case complete:
+				w.next, w.seen = e.Index+1, 0
+			case e.Index == w.next:
+				w.seen++
+			default:
+				w.next, w.seen = e.Index, 1
+			}
 			progressed = true
 		case "progress":
 			var p server.ProgressEvent
 			if err := json.Unmarshal(data, &p); err != nil {
 				return err
 			}
-			w.next = max(w.next, p.Index+1)
+			if p.Index >= w.next {
+				w.next, w.seen = p.Index+1, 0
+			}
 		case "error":
 			var er server.ErrorResponse
 			_ = json.Unmarshal(data, &er)
@@ -234,10 +249,13 @@ func (w *Watch) stream(ctx context.Context, c *Client, endpoint, prefix string, 
 }
 
 // readSSE parses a text/event-stream body and calls fn for each event.
-func readSSE(body io.Reader, fn func(event string, data []byte) error) error {
+// complete is whether the event had an id: the server leaves it out on all
+// but the last event of a transaction.
+func readSSE(body io.Reader, fn func(event string, complete bool, data []byte) error) error {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 64<<10), 8<<20) // one event holds a value of up to 1 MiB, JSON-escaped
 	var event string
+	var complete bool
 	var data bytes.Buffer
 	for sc.Scan() {
 		line := sc.Text()
@@ -247,13 +265,15 @@ func readSSE(body io.Reader, fn func(event string, data []byte) error) error {
 				if event == "" {
 					event = "message"
 				}
-				if err := fn(event, data.Bytes()); err != nil {
+				if err := fn(event, complete, data.Bytes()); err != nil {
 					return err
 				}
 			}
-			event = ""
+			event, complete = "", false
 			data.Reset()
 		case strings.HasPrefix(line, ":"): // comment
+		case strings.HasPrefix(line, "id:"):
+			complete = true
 		case strings.HasPrefix(line, "event:"):
 			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 		case strings.HasPrefix(line, "data:"):

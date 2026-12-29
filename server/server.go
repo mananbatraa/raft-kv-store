@@ -42,6 +42,13 @@ type Watchable interface {
 	Watch(ctx context.Context, req kv.WatchRequest) (*kv.Watcher, error)
 }
 
+// Transactional is implemented by stores that support transactions
+// (kv.Server does). The /v1/txn endpoint exists only when the store
+// implements it.
+type Transactional interface {
+	Txn(ctx context.Context, req kv.TxnRequest) (kv.Result, error)
+}
+
 // Membership is the subset of raft.Node the admin endpoints need.
 type Membership interface {
 	Members() []raft.Member
@@ -114,6 +121,9 @@ func New(store Store, raftHandler raft.Handler, opts Options) *API {
 		a.handle("GET /v1/keys", func(w http.ResponseWriter, r *http.Request) { a.handleList(w, r, ws) })
 		// Not instrumented: a stream's lifetime is not a request latency.
 		a.mux.HandleFunc("GET /v1/watch", func(w http.ResponseWriter, r *http.Request) { a.handleWatch(w, r, ws) })
+	}
+	if ts, ok := store.(Transactional); ok {
+		a.handle("POST /v1/txn", func(w http.ResponseWriter, r *http.Request) { a.handleTxn(w, r, ts) })
 	}
 	if opts.Membership != nil {
 		a.handle("GET /v1/members", a.handleMembers)
@@ -265,18 +275,29 @@ func (a *API) handlePost(w http.ResponseWriter, r *http.Request) {
 	a.propose(w, r, cmd)
 }
 
+// clientIdentity returns the idempotency identity of r, empty if it has
+// none. On error it has written a 400.
+func clientIdentity(w http.ResponseWriter, r *http.Request) (id string, seq uint64, ok bool) {
+	id = r.Header.Get(HeaderClientID)
+	if id == "" {
+		return "", 0, true
+	}
+	seq, err := strconv.ParseUint(r.Header.Get(HeaderSeq), 10, 64)
+	if err != nil || seq == 0 {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: HeaderSeq + " must be a positive integer when " + HeaderClientID + " is set"})
+		return "", 0, false
+	}
+	return id, seq, true
+}
+
 func (a *API) propose(w http.ResponseWriter, r *http.Request, cmd kv.Command) {
 	if cmd.Key == "" {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "empty key"})
 		return
 	}
-	if id := r.Header.Get(HeaderClientID); id != "" {
-		seq, err := strconv.ParseUint(r.Header.Get(HeaderSeq), 10, 64)
-		if err != nil || seq == 0 {
-			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: HeaderSeq + " must be a positive integer when " + HeaderClientID + " is set"})
-			return
-		}
-		cmd.ClientID, cmd.Seq = id, seq
+	var ok bool
+	if cmd.ClientID, cmd.Seq, ok = clientIdentity(w, r); !ok {
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), a.opts.RequestTimeout)
 	defer cancel()
@@ -411,12 +432,13 @@ func (a *API) handleStatus(w http.ResponseWriter, _ *http.Request) {
 
 // writeError maps store errors to HTTP statuses:
 //
-//	400 Bad Request          invalid membership change
+//	400 Bad Request          invalid membership change or transaction
 //	409 Conflict             another membership change is in progress, the
 //	                         change was lost to a leader change, or a
 //	                         leadership transfer did not complete (retry)
 //	410 Gone                 a watch asked for events this node no longer
 //	                         keeps (list again, then watch from its index)
+//	413 Content Too Large    a transaction would return too much data
 //	421 Misdirected Request  not the leader (body names the leader if known)
 //	429 Too Many Requests    the node is at its watcher limit
 //	503 Service Unavailable  leadership lost mid-request, leadership being
@@ -438,7 +460,9 @@ func (a *API) writeError(w http.ResponseWriter, err error) {
 		})
 	case errors.Is(err, kv.ErrTooManyWatchers):
 		writeJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: err.Error()})
-	case errors.Is(err, raft.ErrInvalidMember):
+	case errors.Is(err, kv.ErrTxnTooLarge):
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{Error: err.Error()})
+	case errors.Is(err, raft.ErrInvalidMember), errors.Is(err, kv.ErrInvalidTxn):
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 	case errors.Is(err, raft.ErrConfigChangeInProgress), errors.Is(err, raft.ErrConfigChangeLost),
 		errors.Is(err, raft.ErrTransferFailed):
