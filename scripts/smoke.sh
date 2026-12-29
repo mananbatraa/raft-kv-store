@@ -77,6 +77,19 @@ grep -q '"type":"put","key":"users/7/name","value":"grace"' "$watch_out" \
 ! grep -q other-key "$watch_out" || { echo "watch leaked a key outside its prefix" >&2; exit 1; }
 rm -f "$watch_out"
 
+# Transactions: move a value between keys atomically; the second attempt's
+# condition no longer holds. A follower serves an atomic multi-key read.
+txn() { # port query json
+  curl -fsS -X POST -H 'Content-Type: application/json' --data "$3" "localhost:$1/v1/txn$2"
+}
+put "$LP" from-key token
+move='{"compare":[{"key":"from-key","op":"equal","value":"token"}],"then":[{"op":"delete","key":"from-key"},{"op":"put","key":"to-key","value":"token"}],"else":[{"op":"get","key":"to-key"}]}'
+txn "$LP" "" "$move" | grep -q '"succeeded":true' || { echo "transaction did not commit" >&2; exit 1; }
+txn "$LP" "" "$move" | grep -q '"succeeded":false.*"value":"token"' || { echo "transaction ran twice" >&2; exit 1; }
+txn "${PORTS[$F]}" "?consistency=follower" '{"then":[{"op":"get","key":"from-key"},{"op":"get","key":"to-key"}]}' \
+  | grep -q '"key":"from-key","found":false.*"key":"to-key","value":"token","found":true' \
+  || { echo "multi-key read on follower failed" >&2; exit 1; }
+
 echo "stopping leader ${NODES[$L]}"
 $COMPOSE stop "${NODES[$L]}"
 sleep 1

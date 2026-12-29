@@ -286,6 +286,19 @@ partitions + drops + snapshots; transfers + partitions).
   end of the file silently dropped the intact records after it.
 - 159 top-level tests, all passing with -race; lint 0 issues.
 
+## Transactions (Dec 29)
+
+- `kv/txn.go`: `OpTxn` carries a `Txn` (compare/then/else) in one log entry;
+  `Server.Txn` serves read-only ones through the read barrier without a log
+  entry. One net event per changed key. Results over 4 MiB undo the
+  transaction. `POST /v1/txn`, `client.Txn`, `GetMany`, `Update`,
+  `kvctl txn`.
+- One index can now have several watch events: `history.collect` never
+  splits them, SSE puts the `id:` on the last one only, and the Go client
+  tracks how many events of a partial index it has delivered.
+- `lincheck.TxnModel` checks multi-key histories (not partitioned by key, so
+  keep them to a few thousand operations).
+
 ## Possible future work
 
 1. Spool incoming snapshot chunks to disk (only matters with a streaming
@@ -296,6 +309,10 @@ partitions + drops + snapshots; transfers + partitions).
    (zone-aware routing).
 4. Watch: optional `prev_value` in events; persist/replay a longer history
    across restarts; MVCC so a multi-page list is one snapshot.
+
+5. Values that are not valid UTF-8 are altered: commands and responses are
+   JSON, which replaces invalid bytes with U+FFFD. Encode commands in binary
+   (or base64) and return raw values, or reject such a PUT with 400.
 
 ## Notes for the next session
 

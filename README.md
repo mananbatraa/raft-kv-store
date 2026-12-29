@@ -10,6 +10,8 @@ check-quorum, log replication with fast conflict backtracking, a
 opt-in **leader leases** (reads with no quorum round trip, about 2x read
 throughput), **linearizable follower reads** (any node serves the read
 after asking the leader for a read index, batched per follower),
+**atomic multi-key transactions** (compare / then / else in one log entry,
+with an optimistic read-modify-write loop in the Go client),
 **ordered prefix scans and resumable watch streams** (list a prefix, then
 follow its changes over server-sent events from any node, resuming on
 another node by log index), and **Prometheus metrics** with alert rules and a provisioned **Grafana
@@ -51,6 +53,7 @@ $ go run ./cmd/kvctl remove-member n1                   # shrink again
 | Observability | `GET /metrics` (Prometheus): term, commit/applied/stable index, apply lag, role, elections, WAL fsync latency and **group-commit batch size**, per-RPC latency, HTTP latency by route; alert rules (no leader, election storms, lagging follower, slow fsync, 5xx rate) checked with `promtool test rules` in CI; provisioned **Grafana dashboard** (24 panels); a test checks every dashboard and alert query against the series a node really exports |
 | Reads | **ReadIndex** (linearizable, no log write), **leader-lease reads** (linearizable under a clock-drift bound, no network round trip while the lease holds, falls back to ReadIndex), **follower reads** (linearizable on any node: one forwarded ReadIndex RPC per batch of concurrent reads, optionally answered from the leader's lease), log reads (linearizable, slower), stale local reads (fast, any node, may be stale) |
 | KV semantics | `get`, `put`, `append`, `delete`, `cas` (incl. create-if-absent); keys kept in a B-tree index for **ordered prefix scans** with cursor paging and a byte budget per page |
+| Transactions | `POST /v1/txn`: if every condition holds (`equal`, `not_equal`, `exists`, `absent`) run one list of operations, else another, **atomically** as a single log entry; read-only transactions skip the log and give a **consistent multi-key snapshot from any node**; `client.Update` runs a Go function as a **serializable transaction** with optimistic concurrency and retries |
 | Watch | `GET /v1/watch` streams changes to a prefix as **server-sent events** whose ids are Raft log indexes, so every node reports the same events with the same ids and a client **resumes on any node** (`?from=` or a browser `EventSource`'s `Last-Event-ID`). Bounded per-node history (no per-watcher buffers), progress events as keep-alives and resume points, `410 Gone` when a watcher fell behind the history or the node installed a snapshot; Go client watch that fails over between nodes with no lost or repeated events |
 | Exactly-once writes | Client ID + sequence number dedup table, replicated and included in snapshots, deterministic bounded eviction |
 | API | JSON over HTTP; followers answer `421` with the leader's address; Go client follows hints and retries safely |
@@ -119,14 +122,14 @@ no disk write.
 | Path | Responsibility |
 |------|----------------|
 | `raft/` | Consensus: `node.go` (state, persistence, group commit, applier), `election.go` (pre-vote, voting), `replication.go` (AppendEntries), `snapshot.go` (chunked InstallSnapshot), `membership.go` (configuration changes, learners), `transfer.go` (leadership transfer), `readindex.go`, `lease.go` (leader leases), `followerread.go` (forwarded ReadIndex, batching), `storage.go` (Storage interface, memory storage), `wal.go` (write-ahead log file storage) |
-| `kv/` | Replicated state machine (`statemachine.go`, with the B-tree key index), the server that drives it through Raft (`server.go`), range scans and the watch history (`watch.go`) |
+| `kv/` | Replicated state machine (`statemachine.go`, with the B-tree key index), the server that drives it through Raft (`server.go`), transactions (`txn.go`), range scans and the watch history (`watch.go`) |
 | `simnet/` | In-process fault-injecting network used by the tests |
 | `internal/lincheck/` | Porcupine model and history recorder |
 | `internal/metrics/` | Prometheus registry, scrape-time state collector, timing decorators for Storage and Transport |
 | `deploy/prometheus/` | Scrape config, alert rules and `promtool` rule tests |
 | `transport/httpraft/` | Raft RPCs over HTTP (gob bodies) |
-| `server/` | Client-facing JSON HTTP API, SSE watch streams (`watch.go`) |
-| `client/` | Go client with leader discovery, retries and idempotent writes; list and failover-aware watch (`watch.go`) |
+| `server/` | Client-facing JSON HTTP API, SSE watch streams (`watch.go`), transactions (`txn.go`) |
+| `client/` | Go client with leader discovery, retries and idempotent writes; list and failover-aware watch (`watch.go`); transactions and `Update` (`txn.go`) |
 | `cmd/kvnode`, `cmd/kvctl`, `cmd/kvbench` | Server, CLI, load generator |
 
 ## Running
@@ -193,6 +196,7 @@ are ignored on restart (addresses in `-peers` are still used to reach peers).
 | `POST /v1/kv/{key...}` | `{"op":"append","value":"..."}` | `200` with the new value |
 | `POST /v1/kv/{key...}` | `{"op":"cas","expected":"old","value":"new"}` or `{"op":"cas","expect_absent":true,"value":"new"}` | `200 {"swapped":true\|false, "value": current}` |
 | `DELETE /v1/kv/{key...}` | | `200 {"found": existed}` |
+| `POST /v1/txn?consistency=` | `{"compare":[...],"then":[...],"else":[...]}` | `200 {"succeeded":true\|false,"results":[...],"index"}` (see [Transactions](#transactions)) |
 | `GET /v1/keys?prefix=&after=&limit=&consistency=` | | `200 {"items":[{"key","value"}],"more":bool,"index"}` in key order; page with `after=<last key>`; `limit` 1–10,000 (default 1,000), pages also stop at ~2 MiB |
 | `GET /v1/watch?prefix=&from=&consistency=` | | `text/event-stream` of `put` / `delete` / `progress` events (see [Watching keys](#watching-keys)) |
 | `GET /v1/members` | | `{"members":[{"id","addr"}],"leader_id"}` |
@@ -214,8 +218,56 @@ Errors: `421` not leader (body has `leader_id` and `leader_addr`), `503`
 leadership lost mid-request or being transferred (safe to retry), `504` no
 quorum in time, `409` another membership change is in progress or a
 leadership transfer did not complete (retry), `400` invalid membership
-change or transfer target, `410` a watch asked for events the node no longer
+change, transfer target or transaction, `413` a value or transaction is too
+large, `410` a watch asked for events the node no longer
 keeps, `429` the node is at its watcher limit.
+
+### Transactions
+
+```
+$ kvctl put stock/apple 3
+$ kvctl txn '{
+    "compare": [{"key":"stock/apple","op":"equal","value":"3"}, {"key":"orders/17","op":"absent"}],
+    "then":    [{"op":"put","key":"stock/apple","value":"2"}, {"op":"put","key":"orders/17","value":"apple"}],
+    "else":    [{"op":"get","key":"stock/apple"}, {"op":"get","key":"orders/17"}]
+  }'
+{ "succeeded": true, "results": [{"op":"put","key":"stock/apple","found":true}, ...], "index": 1044 }
+```
+
+- Conditions are `equal`, `not_equal` (true for a missing key), `exists` and
+  `absent`; operations are `get`, `put`, `append` and `delete`, run in order.
+  `succeeded: false` is a normal `200` with the results of `else`.
+- A transaction that can write goes through the leader and is applied at
+  most once, like any other write. One that only reads takes
+  `?consistency=`, so with `follower` any node serves the snapshot.
+- Up to 128 entries per list. A transaction whose results exceed 4 MiB is
+  undone and answered with `413`.
+
+From Go, `Update` does the compare-and-retry for you:
+
+```go
+err := c.Update(ctx, func(tx *client.Tx) error {
+    from, _, err := tx.Get("acct/ada")
+    if err != nil {
+        return err
+    }
+    to, _, err := tx.Get("acct/bob")
+    if err != nil {
+        return err
+    }
+    if num(from) < 10 {
+        return errInsufficientFunds // nothing is written
+    }
+    tx.Put("acct/ada", str(num(from)-10))
+    tx.Put("acct/bob", str(num(to)+10))
+    return nil
+})
+```
+
+It commits only if no key the function read has changed; otherwise the
+failed attempt's `else` branch has already fetched the current values and
+the function runs again on them. `GetMany` reads several keys as one
+snapshot.
 
 ### Watching keys
 
@@ -255,6 +307,10 @@ data: {"type":"delete","key":"users/1","index":1043}
   snapshot it installed), gets `410 Gone` / an `error` event with
   `compacted_index`: list again and watch from there. The Go client
   surfaces this as `client.ErrCompacted`.
+- **Transactions stay whole.** A transaction sends one event per key it
+  changed, with the net result, all carrying its index. Only the last has an
+  `id:`, so a client cut off half-way resumes at the whole transaction; the
+  Go client also skips the part it had already delivered.
 - Watches are served by any node from its applied state, so events are
   committed and never rolled back; a follower's stream may trail the
   leader's by its apply lag. Puts, appends and successful CAS are `put`
@@ -406,6 +462,19 @@ sequential writes, the serving node stopped half-way, every value seen
 exactly once and in order. The docker smoke test lists and watches on a
 follower with `curl`.
 
+**Transaction tests.** `kv/txn_unit_test.go` checks conditions, branch
+order, net-effect events, undo of oversized transactions, retries across a
+snapshot and that no batch limit splits a transaction's events.
+`TestLinearizableTxns` and `TestLinearizableTxnsEverything` (below) use a
+second porcupine model that is *not* split by key, so a torn multi-key read
+or a lost update fails the check (`internal/lincheck/txn_test.go` feeds the
+model both). `TestClientUpdateBankSurvivesFailover` moves money between
+accounts from four clients while the leader is stopped and restarted:
+every snapshot read from any node adds up to the same total, and the final
+balances match the receipts the transfers wrote.
+`TestClientWatchResumesInsideTxn` cuts a watch stream in the middle of a
+transaction, twice.
+
 **Linearizability tests** (`kv/cluster_test.go`) run 5–7 concurrent clients
 doing random `get`/`put`/`append`/`delete` on a few hot keys while a
 **nemesis** injects faults, record every operation's invocation and response
@@ -429,6 +498,8 @@ time, and check the history with porcupine:
 | `TestLinearizableFollowerReadsEverything` | follower reads + drops, partitions, crashes and snapshots | ~250–500 |
 | `TestLinearizableFollowerLeaseReads` | follower reads answered from the leader's lease + drops, partitions, crashes, snapshots | ~400 |
 | `TestLinearizableChunkedSnapshots` | partitions + crashes + unreliable network, snapshots streamed in 64-byte chunks | ~400 |
+| `TestLinearizableTxns` | none; multi-key snapshot reads and conditional writes, about half of them conflicting | ~5,700 |
+| `TestLinearizableTxnsEverything` | the same with drops, partitions, crashes and snapshots, 5 nodes | ~470 |
 | `TestLinearizableEverything` | drops, partitions, crashes and snapshots at once, 5 nodes, 7 clients | ~1,000 |
 
 Writes whose outcome a client never learns are recorded as "may have taken
@@ -473,6 +544,17 @@ state-machine overhead; `make bench`, parallel clients):
 Without leases, **ReadIndex is the cheapest linearizable read**: it costs
 one heartbeat round instead of a log append, an fsync on a majority and an
 apply. A lease removes that round as well (100x in-process).
+
+**Transactions** cost about one operation however many keys they touch
+(measured together on another run of the same benchmark, so compare within
+this table):
+
+| Operation | Latency/op (parallel) |
+|---|---|
+| `put`, 1 key | 53–57 µs |
+| transaction, 8 puts | 50–53 µs |
+| `get`, ReadIndex, 1 key | 38–39 µs |
+| read-only transaction, 8 gets, ReadIndex | 38–39 µs |
 
 **Leader-lease reads over HTTP** (same 3-node cluster on one machine as
 above, `kvbench -clients 16 -duration 8s`, 100-byte values, two runs each,
@@ -597,6 +679,14 @@ leader's first heartbeat.
   the replicated state (and of snapshots), so a retry routed to a new leader
   after failover still sees the original result. Eviction is by least-recent
   log index, so every replica evicts the same sessions.
+- **Transactions are one log entry, not a lock protocol.** With a single Raft
+  group every command already runs alone on every replica, so a
+  compare/then/else command is atomic without locks or two-phase commit.
+  Interactive transactions are built on top, in the client, by comparing the
+  *values* read. Comparing versions would be stricter for no gain: a
+  function of the values it read gives the same answer if they are back to
+  what they were. What `Update` does not cover is a range: keys that appear
+  under a prefix after `List` are not detected.
 - **Snapshots are taken by the service, installed by Raft.** Raft hands the
   snapshot to the service on the same ordered apply channel as entries, so the
   service never sees a snapshot and entries out of order.
@@ -663,6 +753,8 @@ leader's first heartbeat.
 - Range scans read each page at its own index (no MVCC), and the watch
   history lives in memory: after a restart a node can only resume watches
   from what it replays out of its log since the last snapshot.
+- Nodes from before transactions skip `txn` log entries, so upgrade every
+  node before sending the first one.
 - Chunks of a snapshot are buffered in memory on the follower before
   install; very large state would want to spool them to disk.
 - The WAL is one file rewritten at each snapshot rather than segments.
